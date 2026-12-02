@@ -53,7 +53,7 @@ After DSH starts, check that the bridge is alive:
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.0.1  port=45871
+# ok  service=dsh-codex-bridge  version=1.0.2  port=45871
 ```
 
 ### 2. Codex side (the plugin)
@@ -81,7 +81,7 @@ codex mcp list
 ```
 
 Ask Codex: *"check the DSH bridge with dsh_status"* — you should see
-`DSH bridge dsh-codex-bridge v1.0.1 — ok on port 45871`.
+`DSH bridge dsh-codex-bridge v1.0.2 — ok on port 45871`.
 
 Uninstall Codex side: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 

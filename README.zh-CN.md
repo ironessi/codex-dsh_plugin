@@ -46,7 +46,7 @@ DSH 启动后确认桥活着：
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.0.1  port=45871
+# ok  service=dsh-codex-bridge  version=1.0.2  port=45871
 ```
 
 ### 2. Codex 侧（插件）
@@ -70,7 +70,7 @@ codex mcp list
 # dsh   C:\Program Files\nodejs\node.exe   …\server\index.mjs   enabled
 ```
 
-对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.0.1 — ok on port 45871` 即成功。
+对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.0.2 — ok on port 45871` 即成功。
 
 卸载：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 

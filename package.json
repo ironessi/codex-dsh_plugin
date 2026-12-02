@@ -1,6 +1,6 @@
 {
   "name": "codex-dsh-plugin",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "Bridge OpenAI Codex and DeepSeek Harness (DSH): a Codex plugin plus a DSH Host plugin that lets Codex dispatch tasks to real DSH sessions.",
   "type": "module",

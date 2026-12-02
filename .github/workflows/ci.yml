@@ -26,3 +26,5 @@ jobs:
         run: npm run check
       - name: Offline MCP protocol tests
         run: npm test
+      - name: Installer config.toml regression test
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\install-config.test.ps1

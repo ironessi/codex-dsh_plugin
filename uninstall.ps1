@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib\codex-config.ps1')
 
 $marketplaceRoot = Join-Path $CodexHome "local-marketplaces\$MarketplaceId"
 if (Test-Path -LiteralPath $marketplaceRoot) {
@@ -20,27 +21,7 @@ if (Test-Path -LiteralPath $marketplaceRoot) {
 $configPath = Join-Path $CodexHome 'config.toml'
 if (Test-Path -LiteralPath $configPath) {
     Copy-Item -LiteralPath $configPath -Destination "$configPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force
-    $text = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
-    $lines = [System.Collections.Generic.List[string]]($text -split "`r?`n")
-    $headersToDrop = @(
-        '^\[\s*marketplaces\.' + [regex]::Escape($MarketplaceId) + '\s*\]',
-        '^\[\s*marketplaces\.' + [regex]::Escape($MarketplaceId) + '\.',
-        '^\[\s*plugins\."' + [regex]::Escape($PluginId) + '@' + [regex]::Escape($MarketplaceId) + '"\s*\]',
-        '^\[\s*mcp_servers\.dsh(\..*)?\s*\]'
-    )
-    $kept = [System.Collections.Generic.List[string]]::new()
-    $skipping = $false
-    foreach ($line in $lines) {
-        if ($line -match '^\s*\[') {
-            $skipping = $false
-            foreach ($pattern in $headersToDrop) {
-                if ($line -match $pattern) { $skipping = $true; break }
-            }
-        }
-        if (-not $skipping) { $kept.Add($line) }
-    }
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($configPath, (($kept -join "`n") + "`n"), $utf8)
+    Remove-CodexBridgeConfig -ConfigPath $configPath -MarketplaceId $MarketplaceId -PluginId $PluginId
     Write-Host "config.toml cleaned: $configPath"
 }
 

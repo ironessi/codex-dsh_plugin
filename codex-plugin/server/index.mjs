@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const SERVER_NAME = 'dsh-codex-bridge';
-const SERVER_VERSION = '1.0.1';
+const SERVER_VERSION = '1.0.2';
 const PROTOCOL_VERSION = '2025-06-18';
 const DEBUG = process.env.DSH_CODEX_BRIDGE_DEBUG === '1';
 

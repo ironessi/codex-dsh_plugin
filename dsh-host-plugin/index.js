@@ -22,7 +22,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 export const name = 'dsh-codex-bridge';
 export const inject = ['agents'];
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PORT_ATTEMPTS = 20;
 const TERMINAL_STATES = new Set(['completed', 'error', 'cancelled', 'interrupted']);

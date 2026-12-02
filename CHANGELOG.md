@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-02
+
+### Fixed
+
+- **Installer**: re-running `install.ps1` appended a second copy of the `dsh-local`,
+  `codex-dsh-bridge` and `dsh` tables instead of replacing them, leaving Codex with a
+  `duplicate key` / `unclosed table` error on startup. On Windows PowerShell 5.1 an
+  array-building expression collapsed four patterns into one array-valued string, so the
+  dedupe filter never matched. The lookup now lives in `lib/codex-config.ps1`
+  (`Update-CodexBridgeConfig` / `Remove-CodexBridgeConfig` / `Get-CodexBridgeDropPatterns`),
+  which both installers share, and `tests/install-config.test.ps1` locks the behaviour in.
+
+### Added
+
+- `lib/codex-config.ps1`: shared, dependency-free `config.toml` editor used by both
+  installers; install/uninstall are now idempotent.
+- `tests/install-config.test.ps1`: PowerShell 5.1 regression test for the config editor
+  (dedupe, stale-block removal, unrelated settings preserved, no BOM), wired into CI.
+
 ## [1.0.1] - 2026-12-02
 
 ### Fixed
