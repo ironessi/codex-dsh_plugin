@@ -1,0 +1,25 @@
+{
+  "name": "codex-dsh-bridge",
+  "version": "1.0.1",
+  "description": "Let Codex delegate tasks to DeepSeek Harness (DSH): start, follow up on, poll, and cancel real DSH sessions from Codex through MCP.",
+  "author": {
+    "name": "DeepSeek Harness community"
+  },
+  "license": "MIT",
+  "keywords": ["deepseek", "dsh", "deepseek-harness", "tasks", "mcp"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "DSH Task Bridge",
+    "shortDescription": "Hand coding tasks to DeepSeek Harness",
+    "longDescription": "Connects Codex to the local DeepSeek Harness desktop app. Codex can start a DSH task (the DSH agent runs it in a real, persisted session with tools and approvals), wait for the result, send follow-up instructions to the same session, list sessions, and cancel running work. Requires the companion DSH Host plugin dsh-codex-bridge to be installed and enabled in DSH.",
+    "developerName": "DeepSeek Harness",
+    "category": "Productivity",
+    "capabilities": ["Interactive"],
+    "defaultPrompt": [
+      "Use DSH to implement this change and report back the test results",
+      "Send a long refactor to DeepSeek Harness and poll it while I keep working here",
+      "Ask DeepSeek Harness what its running tasks are doing"
+    ],
+    "brandColor": "#4B6BFB"
+  }
+}

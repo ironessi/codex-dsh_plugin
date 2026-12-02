@@ -1,1 +1,199 @@
-# codex-dsh_plugin
+# codex-dsh-bridge
+
+**Let OpenAI Codex hand real tasks to DeepSeek Harness (DSH) — and get the result back.**
+
+Codex can start a DSH task, wait for it or poll it, continue the *same* DSH session with
+follow-ups, list the DSH sessions it can resume, and cancel running work. Every task runs
+inside a genuine, persisted DSH session, so it shows up in the DSH GUI, can use DSH tools
+with DSH approvals, and survives restarts.
+
+[![CI](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org)
+
+English · [简体中文](README.zh-CN.md)
+
+```mermaid
+flowchart LR
+  subgraph Codex["OpenAI Codex"]
+    A[Agent] --> B["MCP tools<br/>dsh_run_task / dsh_task / …"]
+  end
+  B -- "stdio (MCP)" --> C["codex-dsh-bridge<br/>Codex plugin · zero-dependency MCP server"]
+  C -- "HTTP + Bearer token<br/>127.0.0.1 only" --> D["dsh-codex-bridge<br/>DSH Host plugin"]
+  D -- "ctx.agents.create / resume" --> E["Real DSH session<br/>(visible & resumable in the DSH app)"]
+```
+
+## Why a bridge plugin
+
+DSH authenticates its own Web/API surface with a token that only ever lives inside the
+running DSH host process — the desktop shell receives the ready URL over IPC, and nothing
+outside that process can mint the URL again. So an external agent cannot simply call the
+DSH Web API. The bridge closes that gap from the inside:
+
+- the **DSH Host plugin** runs a small loopback HTTP server, writes `~/.dsh/codex-bridge.json`
+  (`url` + random `token`), and drives real sessions through the DSH `agents` service;
+- the **Codex plugin** reads that discovery file and exposes MCP tools that proxy to it.
+
+No DSH token is ever copied into Codex, and nothing is exposed outside `127.0.0.1`.
+
+## Install
+
+Two halves, both required.
+
+### 1. DSH side (the Host plugin)
+
+Install `dsh-host-plugin/` into your DSH profile:
+
+- **GUI**: DSH → Plugins → **Add plugin** → choose the `dsh-host-plugin` directory, then restart DSH.
+- **Agent-assisted**: ask a DSH agent to call
+  `plugin_manager install_bundle` with the absolute path of `dsh-host-plugin/`, then reload/restart DSH.
+
+After DSH starts, check that the bridge is alive:
+
+```powershell
+Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
+Invoke-RestMethod http://127.0.0.1:45871/health
+# ok  service=dsh-codex-bridge  version=1.0.1  port=45871
+```
+
+### 2. Codex side (the plugin)
+
+```powershell
+cd <this repo>
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The installer (idempotent):
+
+1. copies `codex-plugin/` into `%USERPROFILE%\.codex\local-marketplaces\dsh-local\plugins\codex-dsh-bridge\`
+   and writes an absolute-path `.mcp.json`;
+2. registers the local marketplace at `…\dsh-local\.agents\plugins\marketplace.json`;
+3. updates `%USERPROFILE%\.codex\config.toml` (backup first) with `[marketplaces.dsh-local]`,
+   `[plugins."codex-dsh-bridge@dsh-local"] enabled = true` and a compatibility
+   `[mcp_servers.dsh]` entry;
+4. copies `skills/dsh-tasks` into `%USERPROFILE%\.codex\skills\`.
+
+Then **fully quit Codex (tray included) and relaunch**, and confirm:
+
+```powershell
+codex mcp list
+# dsh   C:\Program Files\nodejs\node.exe   …\server\index.mjs   enabled
+```
+
+Ask Codex: *"check the DSH bridge with dsh_status"* — you should see
+`DSH bridge dsh-codex-bridge v1.0.1 — ok on port 45871`.
+
+Uninstall Codex side: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
+
+## Usage
+
+Just talk to Codex, or name the tools explicitly:
+
+> Run the test suite in `C:\work\project` with DSH and summarize the failures.
+
+> Start a long refactor in DSH, don't wait — poll it while I keep working here.
+
+> Continue the DSH task you started: now also update the changelog.
+
+> Which DSH sessions can you resume for this workspace?
+
+| MCP tool | What it does |
+| --- | --- |
+| `dsh_run_task` | Start a DSH task (new session, or an existing resumable `session_id`); `wait` until it finishes or `timeout_seconds` elapses |
+| `dsh_send_task` | Fire-and-forget variant of `dsh_run_task` |
+| `dsh_task` | Fetch one task, optionally waiting; returns assistant output + tool trail |
+| `dsh_task_list` | List tasks known to the bridge |
+| `dsh_continue_task` | Send a follow-up instruction to the **same** DSH session |
+| `dsh_cancel_task` | Cancel a running task |
+| `dsh_sessions` | List resumable DSH sessions for a workspace |
+| `dsh_status` / `dsh_health` | Connectivity and version check |
+
+Task results contain: state (`starting` / `running` / `completed` / `error` / `cancelled`
+/ `interrupted`), session id, model, turn count, tool calls with args/result previews,
+`waiting_for_approval` and idle duration.
+
+## HTTP API (DSH Host plugin)
+
+All routes require `Authorization: Bearer <token>` except `/health`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/health` | Unauthenticated liveness probe (`ok`, `version`, `port`) |
+| GET | `/v1/status` | Bridge version, port, default model, task counts |
+| GET | `/v1/tasks?limit=50` | Task list (newest first) |
+| POST | `/v1/tasks?wait=1&timeout_seconds=…` | Create and run a task |
+| GET | `/v1/tasks/:id?wait=1&timeout_seconds=…` | Task detail / wait for terminal state |
+| POST | `/v1/tasks/:id/continue` | Follow-up instruction in the same session |
+| POST | `/v1/tasks/:id/cancel` | Cancel the task |
+| GET | `/v1/sessions?cwd=…&limit=…` | Resumable sessions from `<DSH_HOME>/sessions` |
+
+`POST /v1/tasks` body:
+
+```jsonc
+{
+  "prompt": "Run the tests and summarize failures",   // or "message"
+  "cwd": "C:\\work\\project",                          // workspace, default = plugin defaultCwd
+  "session_id": "session-…",                          // optional: resume an existing session
+  "title": "nightly tests",                           // optional label
+  "preset": "default",                                // optional DSH agent preset id
+  "model": "deepseek-flash",                          // optional, default = DSH default-model
+  "reasoning_effort": "high",                         // optional
+  "auto_approve": false,                              // default false
+  "wait": true,
+  "timeout_seconds": 120
+}
+```
+
+## Security
+
+- The bridge listens on **127.0.0.1 only** and authenticates with a random 32-byte token,
+  compared in constant time. The token + URL live in `~/.dsh/codex-bridge.json`.
+- `auto_approve` defaults to **false**: any tool that needs approval parks the task in
+  `waiting_for_approval` and you approve it in the DSH GUI, like any other DSH session.
+  Set `auto_approve: true` only for automations you explicitly trust.
+- When the DSH plugin is disabled or reloaded, agents it created are cancelled and disposed;
+  reloading rotates the token, and the Codex side re-discovers it automatically.
+
+## Compatibility
+
+| Piece | Requirement |
+| --- | --- |
+| Codex | Desktop build with local marketplaces + MCP support (tested on 26.1120 / CLI 0.110.0). This build has **no `codex plugin` CLI**, hence the file-based install. |
+| DSH | `>= 0.2.2-rc.2` (desktop profile tested) |
+| Node.js | `>= 18` (the MCP server uses only built-ins) |
+| OS | Windows 10/11 (PowerShell 5.1 or 7). The DSH host plugin itself is OS-agnostic. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `dsh_health` says "no discovery file was found" | The DSH Host plugin is not installed/enabled, or DSH was not restarted. Check `~/.dsh/codex-bridge.json`. |
+| `401 unauthorized` | Discovery file is stale (DSH reloaded). The server re-reads it automatically; restart Codex if it persists. |
+| `unclosed table, expected ]` in `config.toml` | Your PowerShell 5.1 wrote a BOM or re-encoded non-ASCII paths. Restore the `config.toml.bak-*` backup; `install.ps1` now reads/writes UTF-8 without BOM. |
+| Tools not visible in Codex | Restart Codex Desktop (tray included). The running session does not hot-reload MCP servers. |
+| `The '<model>' model is not supported when using Codex with a ChatGPT account` | Codex CLI model/account mismatch — unrelated to this plugin. Pick a model your account can use, or use the desktop app. |
+
+## Development
+
+```powershell
+npm test                      # offline MCP protocol tests (node --test, no DSH needed)
+node scripts/e2e-bridge.cjs   # end-to-end against the running DSH bridge (creates a real session)
+node scripts/e2e-async.cjs    # async / continue / cancel flows
+node scripts/mcp-smoke.mjs <abs path to codex-plugin\server\index.mjs>
+```
+
+Layout:
+
+```
+codex-plugin/            Codex side: portable plugin.json, .codex-plugin/plugin.json,
+                         mcp.json + .mcp.json, skills/dsh-tasks/SKILL.md, server/index.mjs
+dsh-host-plugin/         DSH side: cordis.patch.yml, index.js (loopback HTTP + agent runtime)
+scripts/                 manual end-to-end probes
+tests/                   offline MCP protocol tests
+install.ps1              install Codex plugin + config
+uninstall.ps1            remove them again
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Contributions welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).

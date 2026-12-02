@@ -1,0 +1,8 @@
+# dsh-codex-bridge bundle patch: mount the bridge row into the Host plugin tree.
+#
+# Installed through `plugin_manager` (or `dsh plugin add`) from the local package
+# directory; no profile file edits are needed because this patch carries the
+# single `insert` of the plugin row.
+- insert:
+    - id: codex-bridge
+      name: 'dsh-codex-bridge'

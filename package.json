@@ -1,0 +1,26 @@
+{
+  "name": "codex-dsh-plugin",
+  "version": "1.0.1",
+  "private": true,
+  "description": "Bridge OpenAI Codex and DeepSeek Harness (DSH): a Codex plugin plus a DSH Host plugin that lets Codex dispatch tasks to real DSH sessions.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "check": "node --check codex-plugin/server/index.mjs && node --check dsh-host-plugin/index.js",
+    "test": "node --test tests/mcp.test.mjs",
+    "e2e": "node scripts/e2e-bridge.cjs",
+    "e2e:async": "node scripts/e2e-async.cjs"
+  },
+  "keywords": [
+    "codex",
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "mcp",
+    "codex-plugin",
+    "dsh-plugin"
+  ]
+}

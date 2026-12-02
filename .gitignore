@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Local probes / logs
+*.log
+codex-exec.log
+.ref/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Test artifacts
+coverage/
+*.tmp

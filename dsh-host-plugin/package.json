@@ -1,0 +1,30 @@
+{
+  "name": "dsh-codex-bridge",
+  "version": "1.0.1",
+  "description": "Loopback control surface that lets Codex dispatch tasks to real DeepSeek Harness sessions.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.2-rc.2"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "codex",
+    "bridge"
+  ],
+  "license": "MIT"
+}
