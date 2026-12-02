@@ -5,6 +5,18 @@
   "description": "Bridge OpenAI Codex and DeepSeek Harness (DSH): a Codex plugin plus a DSH Host plugin that lets Codex dispatch tasks to real DSH sessions.",
   "type": "module",
   "license": "MIT",
+  "author": {
+    "name": "ironessi",
+    "url": "https://github.com/ironessi"
+  },
+  "homepage": "https://github.com/ironessi/codex-dsh_plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ironessi/codex-dsh_plugin.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ironessi/codex-dsh_plugin/issues"
+  },
   "engines": {
     "node": ">=18"
   },

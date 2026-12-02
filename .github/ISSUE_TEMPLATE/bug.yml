@@ -1,0 +1,60 @@
+name: Bug report
+description: Something in the Codex ⇄ DSH bridge does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please fill in the environment first — most issues come from
+        a missing/disabled DSH plugin or a stale discovery file.
+  - type: input
+    id: codex-version
+    attributes:
+      label: Codex version
+      placeholder: "Desktop 26.1120.6357.0 / CLI 0.110.0"
+    validations:
+      required: true
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH version
+      placeholder: "0.2.2-rc.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: side
+    attributes:
+      label: Which side is failing?
+      options:
+        - Codex side (MCP tools missing / erroring)
+        - DSH side (no discovery file / bridge not running)
+        - Task runs but result is wrong
+        - Install / uninstall
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Include the tool call, the error text, and what you expected.
+      placeholder: |
+        dsh_health ->
+        {"isError":true,"content":[{"type":"text","text":"..."}]}
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Paste the output of these commands (token is safe to redact).
+      render: powershell
+      value: |
+        Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
+        Invoke-RestMethod http://127.0.0.1:45871/health
+        codex mcp list
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config.toml blocks
+      description: The `[marketplaces.dsh-local]`, `[plugins."codex-dsh-bridge@dsh-local"]` and `[mcp_servers.dsh]` sections.
+      render: toml

@@ -178,6 +178,19 @@ install.ps1              安装 Codex 插件并写配置
 uninstall.ps1            卸载
 ```
 
+## 路线图
+
+- [ ] 等 Codex 提供 `codex plugin` / 图形化 marketplace 后接入一键安装
+- [ ] `dsh_task` 订阅式进度通知，Codex 不用轮询
+- [ ] 按任务粒度的 token 权限与审计日志
+- [ ] macOS / Linux 安装脚本
+
+## 相关
+
+- [Model Context Protocol](https://modelcontextprotocol.io) — Codex 访问本插件所用的 stdio 传输协议
+- [Agent Plugins 1.0](https://agent-plugins.org) — 本插件遵循的可移植 `plugin.json` / `mcp.json` 规范
+- DeepSeek Harness（DSH）— 桥所驱动的本地 agent 运行时
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。欢迎贡献，见 [CONTRIBUTING.md](CONTRIBUTING.md)。

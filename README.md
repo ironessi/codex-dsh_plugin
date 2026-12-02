@@ -194,6 +194,19 @@ install.ps1              install Codex plugin + config
 uninstall.ps1            remove them again
 ```
 
+## Roadmap
+
+- [ ] one-click install through `codex plugin` / a Codex UI marketplace entry, once that surface ships
+- [ ] `dsh_task` streaming notifications so Codex can react to progress instead of polling
+- [ ] per-task token scoping and an audit log
+- [ ] macOS / Linux installer script
+
+## Related
+
+- [Model Context Protocol](https://modelcontextprotocol.io) — the stdio transport Codex uses to reach this plugin
+- [Agent Plugins 1.0](https://agent-plugins.org) — the portable `plugin.json` / `mcp.json` specification this plugin follows
+- DeepSeek Harness (DSH) — the local agent runtime the bridge drives
+
 ## License
 
 MIT — see [LICENSE](LICENSE). Contributions welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).

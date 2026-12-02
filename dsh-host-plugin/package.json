@@ -26,5 +26,12 @@
     "codex",
     "bridge"
   ],
+  "author": "ironessi",
+  "homepage": "https://github.com/ironessi/codex-dsh_plugin#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ironessi/codex-dsh_plugin.git",
+    "directory": "dsh-host-plugin"
+  },
   "license": "MIT"
 }
