@@ -8,6 +8,7 @@ inside a genuine, persisted DSH session, so it shows up in the DSH GUI, can use 
 with DSH approvals, and survives restarts.
 
 [![CI](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ironessi/codex-dsh_plugin?label=release&color=blue)](https://github.com/ironessi/codex-dsh_plugin/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org)
 
@@ -193,6 +194,16 @@ tests/                   offline MCP protocol tests
 install.ps1              install Codex plugin + config
 uninstall.ps1            remove them again
 ```
+
+## Releases
+
+| Version | Date | Highlights |
+| --- | --- | --- |
+| [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | Idempotent `config.toml` registration (`lib/codex-config.ps1`), installer regression test |
+| [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | Session create-fallback, UTF-8-without-BOM install scripts, Chinese/English docs |
+| [v1.0.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.0) | 2026-12-02 | First public release: DSH Host bridge + Codex MCP plugin + installers |
+
+See the [full changelog](CHANGELOG.md) for details.
 
 ## Roadmap
 

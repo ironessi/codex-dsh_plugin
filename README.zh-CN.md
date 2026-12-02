@@ -7,6 +7,7 @@ DSH 会话、取消正在跑的任务。每个任务都跑在真实的、持久�
 可接管，会用到 DSH 的工具与审批，重启后仍可恢复。
 
 [![CI](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ironessi/codex-dsh_plugin?label=release&color=blue)](https://github.com/ironessi/codex-dsh_plugin/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [English](README.md) · 简体中文
@@ -177,6 +178,16 @@ tests/                   离线 MCP 协议测试
 install.ps1              安装 Codex 插件并写配置
 uninstall.ps1            卸载
 ```
+
+## 版本发布
+
+| 版本 | 日期 | 要点 |
+| --- | --- | --- |
+| [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | `config.toml` 注册幂等化（`lib/codex-config.ps1`），新增安装器回归测试 |
+| [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | 会话创建回退、安装脚本 UTF-8 无 BOM、完善中英文文档 |
+| [v1.0.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.0) | 2026-12-02 | 首个公开版本：DSH Host 桥 + Codex MCP 插件 + 安装脚本 |
+
+详见[完整变更日志](CHANGELOG.md)。
 
 ## 路线图
 
