@@ -56,7 +56,7 @@ After DSH starts, check that the bridge is alive:
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.1.0  port=45871
+# ok  service=dsh-codex-bridge  version=1.3.0  port=45871
 ```
 
 ### 2. Codex side (the plugin)
@@ -84,7 +84,7 @@ codex mcp list
 ```
 
 Ask Codex: *"check the DSH bridge with dsh_status"* — you should see
-`DSH bridge dsh-codex-bridge v1.1.0 — ok on port 45871`.
+`DSH bridge dsh-codex-bridge v1.3.0 — ok on port 45871`.
 
 Uninstall Codex side: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
@@ -108,7 +108,9 @@ Just talk to Codex, or name the tools explicitly:
 
 Since v1.1.0 the DSH-side plugin observes **every** session in the DSH process — including
 the ones *you* start in the DSH desktop app. That closes the usual blind spot: Codex no
-longer only sees tasks it started itself.
+longer only sees tasks it started itself. Since v1.3.0 it also reads DSH's **managed job ledger**, so
+background work that outlives the tool call — training runs, dev servers, detached shell jobs — stays
+visible with its live status, progress line and output tail.
 
 | MCP tool | What it does |
 | --- | --- |
@@ -122,6 +124,10 @@ longer only sees tasks it started itself.
 | `dsh_session` | Read one session by id — GUI-started or bridge-started — optionally blocking while it runs |
 | `dsh_session_events` | Cheap event tail of one session (turn starts/ends, tool calls/results, approvals, errors) for progress polling |
 | `dsh_cancel_session` | Cancel the live turn of any session by id |
+| `dsh_jobs` | List DSH **managed jobs** (live `running` / `stopping`, plus finished ones), optionally per session |
+| `dsh_job` | One managed job: status, progress, detail and output tail |
+| `dsh_job_cancel` | Stop a managed job |
+| `dsh_watch` | Add / list / remove a **background watch** over a file (with `progress_regex`) and/or a process, for work DSH did not wrap in a managed job |
 | `dsh_status` / `dsh_health` | Connectivity check, default model, task counts, currently running sessions |
 
 Task results contain: state (`starting` / `running` / `completed` / `error` / `cancelled`
@@ -131,6 +137,22 @@ Task results contain: state (`starting` / `running` / `completed` / `error` / `c
 Sessions that are not running any more are read back from the DSH session log, so
 `dsh_session` still returns their title and last answer — the "what was that experiment
 doing?" case works after the fact too.
+
+### Background work: session idle does not mean it stopped
+
+A DSH session going `idle` only means its turn ended; a job it started keeps running.
+Since v1.3.0 the bridge subscribes to DSH's job registry and to the `job/registered` /
+`job/settled` session events, so `dsh_jobs` answers "is it still running" from the job
+ledger instead of from the session state:
+
+- `dsh_jobs {session_id: "session-…", live: true}` — live jobs of one session
+- `dsh_job {job_id: "pwsh-…"}` — status, progress, detail, and the tail of job output
+- `dsh_job_cancel {job_id: "pwsh-…"}` — stop it from Codex
+
+For detached work that is **not** a managed job, use `dsh_watch`: point it at the log or
+progress file with a `progress_regex` (for example `(\d+/\d+)`) and at the process command
+line; the bridge then reports `running`, `recent_activity`, `stalled` or `unknown` instead of
+leaving you to guess from the session.
 
 ## HTTP API (DSH Host plugin)
 
@@ -148,6 +170,12 @@ All routes require `Authorization: Bearer <token>` except `/health`.
 | GET | `/v1/sessions?cwd=…&running=1&text=1&tail=20&limit=30` | All DSH sessions: live state, title, counters, optional event tail |
 | GET | `/v1/sessions/:id?wait=1&timeout_seconds=…&text=1&tail=20` | One session (any origin); blocks while running when `wait=1` |
 | POST | `/v1/sessions/:id/cancel` | Cancel the live turn of any session |
+| GET | `/v1/jobs?session=…&live=1&limit=50` | Managed DSH jobs, live first |
+| GET | `/v1/jobs/:id` | One job: status, progress, output tail |
+| POST | `/v1/jobs/:id/cancel` | Stop a job |
+| GET | `/v1/watches` | Background watches with live state |
+| POST | `/v1/watches` | Add a watch (`name`, `files`, `progress_regex`, `process`, `stale_seconds`, `session_id`) |
+| GET \| DELETE | `/v1/watches/:id` | Read or remove one watch |
 
 `POST /v1/tasks` body:
 
@@ -202,6 +230,8 @@ npm test                      # offline MCP protocol tests (node --test, no DSH 
 node scripts\e2e-bridge.cjs   # end-to-end against the running DSH bridge (creates a real session)
 node scripts\e2e-async.cjs    # async / continue / cancel flows
 node scripts\e2e-session-observe.cjs  # live + historical session observation, cancel by session id
+node scripts\e2e-watch.mjs    # background watch over a detached process + progress file
+node scripts\e2e-jobs.mjs     # managed DSH jobs: live state, detail, cancel
 node scripts\mcp-smoke.mjs <abs path to codex-plugin\server\index.mjs>
 ```
 
@@ -221,6 +251,8 @@ uninstall.ps1            remove them again
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| [v1.3.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.0) | 2026-12-03 | DSH **managed jobs**: `dsh_jobs` / `dsh_job` / `dsh_job_cancel` with live status, progress and output tail — a session going idle no longer looks like stopped work |
+
 | [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | See **every** DSH session: `dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`, live state + titles + counters for GUI-started work |
 | [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | Idempotent `config.toml` registration (`lib/codex-config.ps1`), installer regression test |
 | [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | Session create-fallback, UTF-8-without-BOM install scripts, Chinese/English docs |
@@ -231,6 +263,7 @@ See the [full changelog](CHANGELOG.md) for details.
 ## Roadmap
 
 - [x] observe sessions started directly in the DSH desktop app (v1.1.0)
+- [x] follow DSH managed jobs and file/process watches for background work (v1.3.0)
 - [ ] one-click install through `codex plugin` / a Codex UI marketplace entry, once that surface ships
 - [ ] `dsh_task` streaming notifications so Codex can react to progress instead of polling
 - [ ] per-task token scoping and an audit log

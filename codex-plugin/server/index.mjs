@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const SERVER_NAME = 'dsh-codex-bridge';
-const SERVER_VERSION = '1.1.0';
+const SERVER_VERSION = '1.3.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const DEBUG = process.env.DSH_CODEX_BRIDGE_DEBUG === '1';
 
@@ -228,6 +228,10 @@ function formatSession(session, { maxChars = 12_000 } = {}) {
     lines.push(`⚠ waiting for a DSH approval prompt: ${session.waiting_for_approval.tool ?? 'tool'}. Approve it in the DSH GUI, or continue with auto_approve: true.`);
   }
   if (session.error) lines.push(`error: ${String(session.error).slice(0, 600)}`);
+  if (Array.isArray(session.live_jobs) && session.live_jobs.length > 0) {
+    lines.push(`background jobs still running (session idle does not stop them): ${session.live_jobs.map((job) => `${job.job_id} ${job.label ?? ''}`).join('; ')}`);
+    lines.push('  use dsh_job {job_id: "..."} for progress/output and dsh_job_cancel to stop.');
+  }
   if (state === 'running') {
     lines.push(`still running: call dsh_session {session_id: "${session.session_id}", wait: true} to block for the result, or dsh_session_events to peek at progress, dsh_cancel_session to stop it.`);
   } else if (session.origin === 'bridge') {
@@ -256,8 +260,72 @@ function formatSession(session, { maxChars = 12_000 } = {}) {
   return lines.join('\n');
 }
 
-function asTextResult(text, isError = false) {
-  return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
+function formatWatch(watch) {
+  const lines = [];
+  const state = String(watch.state ?? 'unknown');
+  lines.push(`DSH background watch ${watch.id} — ${state} — ${watch.name ?? ''}`);
+  if (watch.summary) lines.push(watch.summary);
+  if (watch.session_id) lines.push(`session: ${watch.session_id}`);
+  lines.push(`stale window: ${watch.stale_seconds ?? 120}s · last checked: ${watch.last_checked_at ? formatAgo(Date.parse(watch.last_checked_at)) : 'never'}`);
+  for (const file of Array.isArray(watch.files) ? watch.files : []) {
+    const bits = [file.exists === true ? `${file.size ?? 0} bytes` : 'missing'];
+    if (file.updated_at) bits.push(`updated ${formatAgo(Date.parse(file.updated_at))}`);
+    if (file.progress) bits.push(`progress ${file.progress}${file.changed_since_last_check ? ' (changed since last check)' : ''}`);
+    if (file.error) bits.push(`error ${String(file.error).slice(0, 200)}`);
+    lines.push(`- file ${file.path} — ${bits.join(' · ')}`);
+  }
+  for (const proc of Array.isArray(watch.process) ? watch.process : []) {
+    lines.push(`- process ${proc.name || 'unknown'}(${proc.pid}) ${proc.commandline ?? ''}`);
+  }
+  if (watch.process_scan_error) lines.push(`note: process scan limited — ${String(watch.process_scan_error).slice(0, 200)}`);
+  if (state === 'running') lines.push('hint: the launched process is alive right now; poll again with dsh_watch {action: "status", watch_id: "..."}.');
+  if (state === 'recent_activity') lines.push('hint: no process matched, but the watched files are still being written — the job is probably alive under another command line.');
+  if (state === 'stalled') lines.push('hint: files went quiet past the stale window and no matching process is alive — the background job likely stopped.');
+  if (state === 'unknown') lines.push('hint: nothing lives at the watched paths yet and no process matched; re-check after the job starts writing.');
+  return lines.join('\n');
+}
+
+function formatWatchList(watches) {
+  if (!Array.isArray(watches) || watches.length === 0) {
+    return 'No background watches. When DSH starts a detached script (Start-Process / nohup), add one: dsh_watch {action: "add", files: ["D:\\\\exp\\\\run.log"], progress_regex: "(\\\\d+)/(\\\\d+)"} or process: {cmdline: "train.py"}.';
+  }
+  return watches.map((watch) => {
+    const summary = watch.summary ? ` — ${watch.summary}` : '';
+    return `- ${watch.id} [${watch.state}] ${watch.name ?? ''}${summary} · checked ${formatAgo(watch.last_checked_at ? Date.parse(watch.last_checked_at) : undefined)}`;
+  }).join('\n');
+}
+
+function formatJob(job, { includeOutput = true } = {}) {
+  const lines = [];
+  const running = job.running === true;
+  lines.push(`DSH job ${job.job_id} — ${job.status ?? 'unknown'}${running ? ' (live)' : ''} — ${job.kind ?? ''}: ${job.label ?? ''}`);
+  if (job.progress) lines.push(`progress: ${job.progress}`);
+  if (job.owner_session) lines.push(`owner session: ${job.owner_session}`);
+  lines.push(`started: ${job.started_at ? formatAgo(Date.parse(job.started_at)) : 'unknown'}${job.finished_at ? ` · finished ${formatAgo(Date.parse(job.finished_at))}` : ''}`);
+  if (job.detail) lines.push(`detail: ${job.detail}`);
+  if (includeOutput && job.text) {
+    lines.push('--- output (tail) ---');
+    lines.push(job.text);
+  }
+  if (running) lines.push(`hint: still running; poll dsh_job {job_id: "${job.job_id}"} or stop it with dsh_job_cancel.`);
+  else lines.push('hint: finished; the output above is the retained tail of its ring.');
+  return lines.join('\n');
+}
+
+function formatJobList(jobs) {
+  if (!Array.isArray(jobs) || jobs.length === 0) {
+    return 'No DSH background jobs. Jobs appear when DSH itself runs work as a job (terminal tool background mode, workflow runs). Ephemeral detached processes that DSH did not register as jobs need dsh_watch instead.';
+  }
+  return jobs.map((job) => {
+    const bits = [job.status ?? 'unknown'];
+    if (job.progress) bits.push(`progress ${job.progress}`);
+    if (job.owner_session) bits.push(`session ${job.owner_session}`);
+    if (job.started_at) bits.push(`started ${formatAgo(Date.parse(job.started_at))}`);
+    return `- ${job.job_id} ${job.kind ?? ''} ${job.label ?? ''} — ${bits.join(' · ')}`;
+  }).join('\n');
+}
+
+function asTextResult(text, isError = false) {  return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
 function requireString(args, key) {
@@ -433,8 +501,70 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_watch',
+    description:
+      'Track detached background work that DSH launched (Start-Process, Start-Job, nohup, ...): the session goes idle when the tool call returns, but the script keeps running. A watch checks whether the launched process is still alive and whether its log/checkpoint files keep updating, and can extract a progress value (e.g. "14/100") from the newest lines. action=add|list|status|remove.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'list', 'status', 'remove'], description: 'Operation to perform (default: list).' },
+        watch_id: { type: 'string', description: 'Watch id, for action=status/remove.' },
+        name: { type: 'string', description: 'Human label for the watch, e.g. "group 4 training".' },
+        session_id: { type: 'string', description: 'DSH session that launched the job (optional context).' },
+        cwd: { type: 'string', description: 'Base directory for relative file paths.' },
+        files: { type: 'array', description: 'Files to watch: paths, or {path, progress_regex} objects.', items: { type: 'string' } },
+        progress_regex: { type: 'string', description: 'Regex applied to the tail of each watched file; the last match is reported as progress, e.g. "(\\\\d+/\\\\d+)" or "step (\\\\d+)".' },
+        process: {
+          type: 'object',
+          description: 'Process matcher: pid, or command-line substrings (cmdline / cmdlines[]).',
+          properties: {
+            pid: { type: 'integer' },
+            cmdline: { type: 'string' },
+            cmdlines: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        stale_seconds: { type: 'integer', minimum: 10, maximum: 86400, description: 'How long without a file update counts as stalled (default 120).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_jobs',
+    description: 'List DSH managed background jobs (DSH terminal background mode, workflow runs): id, kind, label, owner session, live status and the producer-written progress line such as "14/100". This is the authoritative "is my background work still running" view — a session going idle does not stop a job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'Only jobs owned by this DSH session.' },
+        live: { type: 'boolean', description: 'Only jobs that are still running.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Max jobs to return (default 30).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_job',
+    description: 'Show one DSH managed job: status, producer progress line, start/finish times, and the retained tail of its output ring.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Job id from dsh_jobs (or from a DSH notice such as "pwsh-<uuid>").' },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
+    name: 'dsh_job_cancel',
+    description: 'Ask DSH to kill one managed background job (uses the DSH jobs registry, not an OS signal guess).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Job id to stop.' },
+        reason: { type: 'string', description: 'Reason recorded in the job detail.' },
+      },
+      required: ['job_id'],
+    },
+  },
+  {
     name: 'dsh_status',
-    description: 'Report DSH bridge health, live DSH agents, task counters, and the default model.',
+    description: 'Report DSH bridge health, live DSH agents, task counters, observed sessions and background watches, plus the default model.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -601,6 +731,72 @@ async function callTool(name, args) {
       const payload = await bridgeRequest('POST', `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, { body: {} });
       return asTextResult(`Cancelled DSH session ${sessionId}.\n${formatSession(payload.session ?? {}, { maxChars: 2000 })}`);
     }
+    case 'dsh_watch': {
+      const action = typeof args?.action === 'string' ? args.action : 'list';
+      if (action === 'add') {
+        const fileSpecs = Array.isArray(args?.files)
+          ? args.files
+            .map((item) => {
+              if (typeof item === 'string') {
+                return typeof args?.progress_regex === 'string'
+                  ? { path: item, progress_regex: args.progress_regex }
+                  : { path: item };
+              }
+              if (item !== null && typeof item === 'object' && typeof item.path === 'string') return item;
+              return undefined;
+            })
+            .filter(Boolean)
+          : [];
+        const body = {
+          ...(typeof args?.name === 'string' ? { name: args.name } : {}),
+          ...(typeof args?.session_id === 'string' ? { session_id: args.session_id } : {}),
+          ...(typeof args?.cwd === 'string' ? { cwd: args.cwd } : {}),
+          ...(fileSpecs.length > 0 ? { files: fileSpecs } : {}),
+          ...(args?.process !== null && typeof args?.process === 'object' ? { process: args.process } : {}),
+          ...(Number.isInteger(args?.stale_seconds) ? { stale_seconds: args.stale_seconds } : {}),
+        };
+        const payload = await bridgeRequest('POST', '/v1/watches', { body });
+        return asTextResult(formatWatch(payload.watch));
+      }
+      if (action === 'list') {
+        const payload = await bridgeRequest('GET', '/v1/watches');
+        return asTextResult(formatWatchList(payload.watches));
+      }
+      if (action === 'status') {
+        const watchId = requireString(args, 'watch_id');
+        const payload = await bridgeRequest('GET', `/v1/watches/${encodeURIComponent(watchId)}`);
+        return asTextResult(formatWatch(payload.watch));
+      }
+      if (action === 'remove') {
+        const watchId = requireString(args, 'watch_id');
+        await bridgeRequest('DELETE', `/v1/watches/${encodeURIComponent(watchId)}`);
+        return asTextResult(`Removed background watch ${watchId}.`);
+      }
+      throw new Error(`unknown dsh_watch action "${action}" (use add | list | status | remove)`);
+    }
+    case 'dsh_jobs': {
+      const params = [];
+      if (typeof args?.session_id === 'string' && args.session_id.length > 0) params.push(`session=${encodeURIComponent(args.session_id)}`);
+      if (args?.live === true) params.push('live=1');
+      params.push(`limit=${optionalInt(args, 'limit', 30, 1, 200)}`);
+      const payload = await bridgeRequest('GET', `/v1/jobs?${params.join('&')}`);
+      const header = payload.available === false
+        ? 'DSH jobs service is not registered in this deployment; job events come from the session log only.\n'
+        : '';
+      return asTextResult(header + formatJobList(payload.jobs));
+    }
+    case 'dsh_job': {
+      const jobId = requireString(args, 'job_id');
+      const payload = await bridgeRequest('GET', `/v1/jobs/${encodeURIComponent(jobId)}`);
+      return asTextResult(formatJob(payload.job));
+    }
+    case 'dsh_job_cancel': {
+      const jobId = requireString(args, 'job_id');
+      const payload = await bridgeRequest('POST', `/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        body: { ...(typeof args?.reason === 'string' ? { reason: args.reason } : {}) },
+      });
+      return asTextResult(`Asked DSH to stop job ${jobId}: ${payload.result}. Poll dsh_job to see it settle.`);
+    }
     case 'dsh_status': {
       const payload = await bridgeRequest('GET', '/v1/status');
       const lines = [
@@ -623,7 +819,24 @@ async function callTool(name, args) {
           lines.push(`  - ${session.session_id} ${session.title ?? '(untitled)'} · turns ${session.turns ?? 0} · pending tools ${session.pending_tools ?? 0}`);
         }
       } else {
-        lines.push('nothing is running right now (this includes tasks the user started in the DSH desktop app).');
+        lines.push('no DSH session has a live turn right now (this includes tasks the user started in the DSH desktop app).');
+      }
+      const watchesInfo = payload.watches ?? {};
+      lines.push(`background watches: ${watchesInfo.total ?? 0} tracked · ${watchesInfo.running ?? 0} process-alive · ${watchesInfo.active ?? 0} active`);
+      if (Array.isArray(watchesInfo.items)) {
+        for (const item of watchesInfo.items.slice(0, 10)) {
+          lines.push(`  - ${item.id} [${item.state}] ${item.name ?? ''}`);
+        }
+      }
+      if ((watchesInfo.active ?? 0) === 0) {
+        lines.push('tip: when DSH starts a detached script (Start-Process / nohup), the session goes idle while the script keeps running — add dsh_watch on its log/checkpoint files to see real progress.');
+      }
+      const jobsInfo = payload.jobs ?? {};
+      lines.push(`managed DSH jobs: ${jobsInfo.total ?? 0} tracked · ${jobsInfo.live ?? 0} live${jobsInfo.available === false ? ' (jobs service unavailable)' : ''}`);
+      if (Array.isArray(jobsInfo.live_jobs)) {
+        for (const job of jobsInfo.live_jobs.slice(0, 10)) {
+          lines.push(`  - ${job.job_id} ${job.kind ?? ''} ${job.label ?? ''}${job.progress ? ` · progress ${job.progress}` : ''}`);
+        }
       }
       return asTextResult(lines.join('\n'));
     }
@@ -655,7 +868,9 @@ function sendError(id, code, message, data) {
 const INSTRUCTIONS = [
   'DeepSeek Harness (DSH) bridge: this server delegates work to the local DSH desktop app, where a separate agent runs each task in a real persisted session (visible in the DSH GUI).',
   'Two ways to work: (a) tasks you launch — dsh_run_task for short work, dsh_send_task + dsh_task to poll, dsh_continue_task to keep a session\'s context, dsh_cancel_task to stop; (b) everything else in DSH — dsh_sessions lists ALL sessions including ones the user started in the desktop app, dsh_session reads one (wait: true blocks for the result), dsh_session_events shows live progress, dsh_cancel_session stops a live turn, and dsh_send_task with a session_id continues an existing session.',
-  'Check dsh_status first when the user asks "what is DSH doing": it reports every observed session and what is running right now, not only bridge tasks.',
+  'Check dsh_status first when the user asks "what is DSH doing": it reports every observed session, what is running right now, background watches, and the live managed jobs, not only bridge tasks.',
+  'DSH managed jobs (terminal background runs, workflows) are the authoritative answer for "is my background work still running": a session going idle does not stop them. Use dsh_jobs to list them (id, label, live status, producer progress line like "14/100"), dsh_job for one job\'s progress plus the retained output tail, dsh_job_cancel to stop one.',
+  'A session going idle does NOT mean background work stopped: if the DSH agent launched a detached script that DSH did not register as a job (Start-Process / nohup), use dsh_watch to track its process and log/checkpoint files — add a watch with the log path and a progress_regex (e.g. "(\\\\d+/\\\\d+)"), then poll dsh_watch {action: "status"}.',
   'Always pass an absolute cwd for repository work so the DSH agent operates in the intended project. Unattended runs may block on DSH approval prompts: pass auto_approve: true when the user has authorized that, otherwise surface "waiting_for_approval" to the user.',
 ].join(' ');
 

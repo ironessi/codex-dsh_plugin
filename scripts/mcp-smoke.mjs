@@ -1,4 +1,4 @@
-// MCP stdio smoke test for codex-plugin/server/index.mjs (v1.1.0).
+// MCP stdio smoke test for codex-plugin/server/index.mjs (v1.3.0).
 // Sends real JSON-RPC frames over stdin and prints the responses.
 // Usage: node scripts\mcp-smoke.mjs [absolute path to server\index.mjs]
 import { spawn } from 'node:child_process';
@@ -58,14 +58,14 @@ const check = (name, ok, detail) => {
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0.0.0' } } });
   const init = await waitFor(1);
   console.log('initialize:', init.result.serverInfo.name, init.result.serverInfo.version, 'tools=', init.result.capabilities.tools !== undefined);
-  check('server advertises version 1.1.0', init.result.serverInfo.version === '1.1.0', init.result.serverInfo.version);
+  check('server advertises version 1.3.0', init.result.serverInfo.version === '1.3.0', init.result.serverInfo.version);
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const list = await waitFor(2);
   const toolNames = list.result.tools.map((tool) => tool.name);
   console.log('tools:', toolNames.join(', '));
-  check('12 tools exposed', toolNames.length === 12, `${toolNames.length} tools`);
+  check('16 tools exposed', toolNames.length === 16, `${toolNames.length} tools`);
   for (const name of ['dsh_session', 'dsh_session_events', 'dsh_cancel_session']) {
     check(`tool ${name} present`, toolNames.includes(name));
   }
@@ -117,6 +117,9 @@ const check = (name, ok, detail) => {
 
   const health = await call('dsh_health', {});
   check('dsh_health ok', !health.isError && health.text.includes('ok'));
+
+  const jobs = await call('dsh_jobs', { limit: 5 });
+  check('dsh_jobs ok', !jobs.isError && /managed DSH jobs/i.test(jobs.text), jobs.text.split('\n')[0]);
 
   const failed = checks.filter((item) => !item.ok);
   console.log(`\n${checks.length - failed.length}/${checks.length} MCP smoke checks passed`);

@@ -34,7 +34,15 @@ port, so a local client can discover it:
 | GET | `/v1/tasks/:id[?wait=1&timeout_seconds=120]` | task detail, optionally wait for the terminal state |
 | POST | `/v1/tasks/:id/cancel` | cancel the run |
 | POST | `/v1/tasks/:id/continue` | follow-up prompt on the same DSH session |
-| GET | `/v1/sessions?cwd=&limit=` | persisted DSH sessions (resumable by id) |
+| GET | `/v1/sessions?cwd=&running=1&text=1&tail=20&limit=30` | every DSH session: live state, title, counters, optional event tail |
+| GET | `/v1/sessions/:id[?wait=1&text=1&tail=20]` | one session, any origin; wait while it runs |
+| POST | `/v1/sessions/:id/cancel` | cancel the live turn of any session |
+| GET | `/v1/jobs?session=&live=1&limit=50` | managed DSH jobs (`running`/`stopping` plus finished) with progress |
+| GET | `/v1/jobs/:id` | one job: status, progress, detail, output tail |
+| POST | `/v1/jobs/:id/cancel` | stop a managed job |
+| GET | `/v1/watches` | background watches with live state |
+| POST | `/v1/watches` | add a watch `{name?, session_id?, files?, progress_regex?, process?, stale_seconds?}` |
+| GET \| DELETE | `/v1/watches/:id` | read or remove one watch |
 
 Task states: `starting` → `running` → `completed` | `error` | `cancelled` |
 `interrupted`. A task view carries `text` (all assistant text), `final_text`
@@ -49,6 +57,7 @@ when a DSH approval prompt is blocking the run.
 | `host` | `127.0.0.1` | loopback bind address |
 | `port` | `45871` | first port tried; falls through to the next 20 |
 | `autoApprove` | `false` | default for tasks that omit `auto_approve` |
+| `observeAll` | `true` | observe every session in the DSH process, not only bridge tasks |
 | `defaultCwd` | `$HOME` | workspace when a request omits `cwd` |
 | `preset` | deployment default | Agent preset to mount on new sessions |
 | `model` | DSH default model | model route override (`"provider/model"` or `{provider, model, reasoningEffort}`) |

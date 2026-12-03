@@ -113,6 +113,10 @@ test('tools/list exposes the full DSH tool set with schemas', async () => {
     'dsh_session',
     'dsh_session_events',
     'dsh_cancel_session',
+    'dsh_watch',
+    'dsh_jobs',
+    'dsh_job',
+    'dsh_job_cancel',
     'dsh_status',
     'dsh_health',
   ];
@@ -141,6 +145,25 @@ test('dsh_session requires a session id before touching the bridge', async () =>
     const response = await client.request('tools/call', { name: 'dsh_session', arguments: {} });
     assert.equal(response.result.isError, true);
     assert.match(response.result.content[0].text, /session_id/);
+  });
+});
+
+test('dsh_watch rejects an unknown action with the supported list', async () => {
+  await withServer(async (client) => {
+    const response = await client.request('tools/call', {
+      name: 'dsh_watch',
+      arguments: { action: 'explode' },
+    });
+    assert.equal(response.result.isError, true);
+    assert.match(response.result.content[0].text, /add \| list \| status \| remove/);
+  });
+});
+
+test('dsh_job requires a job id before touching the bridge', async () => {
+  await withServer(async (client) => {
+    const response = await client.request('tools/call', { name: 'dsh_job', arguments: {} });
+    assert.equal(response.result.isError, true);
+    assert.match(response.result.content[0].text, /job_id/);
   });
 });
 

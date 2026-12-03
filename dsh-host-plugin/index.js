@@ -17,12 +17,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
 export const name = 'dsh-codex-bridge';
 export const inject = ['agents'];
 
-const VERSION = '1.1.0';
+const VERSION = '1.3.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PORT_ATTEMPTS = 20;
 const TERMINAL_STATES = new Set(['completed', 'error', 'cancelled', 'interrupted']);
@@ -359,6 +360,8 @@ export function apply(ctx, config = {}) {
     const liveAgent = agentOfSession(record.sessionId);
     const liveRunning = liveAgent !== undefined && liveAgent.status === 'running';
     const pending = [...record.pendingTools.values()].map((item) => ({ name: item.name, started_at: item.startedAt }));
+    const sessionJobs = [...managedJobs.values()].filter((job) => job.owner === record.sessionId);
+    const liveJobs = sessionJobs.filter((job) => jobIsLive(job));
     const state = record.state === 'running' || liveRunning ? 'running' : record.state;
     return {
       session_id: record.sessionId,
@@ -381,6 +384,8 @@ export function apply(ctx, config = {}) {
       last_event_at: record.lastEventAt ?? null,
       last_assistant_at: record.lastAssistantAt ?? null,
       error: record.error ?? null,
+      job_count: sessionJobs.length,
+      live_jobs: liveJobs.slice(-5).map((job) => managedJobView(job)),
       task_id: task?.taskId ?? null,
       ...(options.text === true ? { text: capText(record.text) ?? null, final_text: capText(record.finalText) ?? null } : {}),
       ...(options.tail > 0 ? { recent_events: record.recent.slice(-options.tail) } : {}),
@@ -440,6 +445,7 @@ export function apply(ctx, config = {}) {
           record.toolCalls += 1;
           record.pendingTools.set(String(data.callId), { name: data.name, startedAt: Date.now() });
           pushObservedEvent(record, 'tool/call', { call_id: data.callId, name: data.name });
+          detectBackgroundLaunch(sessionId, data);
           break;
         }
         case 'tool/result': {
@@ -449,6 +455,24 @@ export function apply(ctx, config = {}) {
           const failed = data.message?.isError === true;
           if (failed) record.failedToolCalls += 1;
           pushObservedEvent(record, 'tool/result', { call_id: callId, name: pending?.name, failed });
+          if (callId !== undefined) {
+            const resultText = Array.isArray(data.message?.content)
+              ? data.message.content
+                .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+                .map((block) => block.text)
+                .join('\n')
+              : '';
+            if (resultText.length > 0) {
+              for (const watch of watches.values()) {
+                if (watch.launchCallId !== String(callId) || watch.sessionId !== sessionId) continue;
+                try {
+                  augmentWatchFromToolResult(watch, resultText);
+                } catch (error) {
+                  ctx.logger.warn(`dsh-codex-bridge: watch augment failed: ${errorChain(error)}`);
+                }
+              }
+            }
+          }
           break;
         }
         case 'user/message': {
@@ -485,6 +509,16 @@ export function apply(ctx, config = {}) {
         }
         case 'approval/decided': {
           record.waitingApproval = undefined;
+          break;
+        }
+        case 'job/registered': {
+          registerManagedJob(data);
+          pushObservedEvent(record, 'job/registered', { job_id: data?.jobId, kind: data?.kind, label: preview(String(data?.label ?? ''), 120) });
+          break;
+        }
+        case 'job/settled': {
+          settleManagedJob(data);
+          pushObservedEvent(record, 'job/settled', { job_id: data?.jobId, status: data?.status, detail: data?.detail });
           break;
         }
         default:
@@ -772,6 +806,561 @@ export function apply(ctx, config = {}) {
   }
 
   //#endregion
+
+  //#region background watchers
+
+  /**
+   * Detached scripts are invisible to session state: DSH finishes the tool call
+   * that started `Start-Process` / `nohup` and the session goes idle while the
+   * experiment keeps writing checkpoints. A watch tracks the launched process
+   * (by command line) and/or the files it writes, so Codex can answer
+   * "is the experiment still running, and how far is it?" without guessing.
+   */
+  const watches = new Map();
+  const WATCH_LIMIT = 200;
+  const WATCH_SIGNATURE_TTL_MS = 5 * 60 * 1000;
+  const BACKGROUND_MARKERS = /start-process|start-job|start-threadjob|nohup|setsid|disown|schtasks\s+\/create|systemd-run/i;
+
+  let processCache = { at: 0, procs: [], error: undefined };
+
+  function parseToolArguments(argumentsValue) {
+    if (typeof argumentsValue !== 'string') return {};
+    try {
+      const parsed = JSON.parse(argumentsValue);
+      if (parsed !== null && typeof parsed === 'object') return parsed;
+      return { command: String(parsed) };
+    } catch {
+      return { command: argumentsValue };
+    }
+  }
+
+  function toolCommand(toolName, argumentsValue) {
+    const parsed = parseToolArguments(argumentsValue);
+    for (const key of ['command', 'cmd', 'script', 'code', 'shell', 'input']) {
+      const value = parsed[key];
+      if (typeof value === 'string' && value.trim().length > 0) return value;
+    }
+    if (Array.isArray(parsed.args)) {
+      const joined = parsed.args.filter((item) => typeof item === 'string').join(' ');
+      if (joined.trim().length > 0) return joined;
+    }
+    return typeof argumentsValue === 'string' ? argumentsValue : '';
+  }
+
+  function absolutePath(rawPath, cwd) {
+    if (path.isAbsolute(rawPath)) return path.normalize(rawPath);
+    return path.resolve(cwd ?? settings.defaultCwd ?? process.cwd(), rawPath);
+  }
+
+  function extractLaunchFiles(command) {
+    const files = new Set();
+    const redirect = /(?:\d?>>?)\s*["']?([^"'\s;&|<>]+)["']?/g;
+    let match;
+    while ((match = redirect.exec(command)) !== null) {
+      const candidate = match[1];
+      if (/\.(?:log|txt|json|jsonl|ndjson|csv|out|err|tsv|yaml|yml)$/i.test(candidate)) files.add(candidate);
+    }
+    return [...files];
+  }
+
+  function extractScript(command) {
+    const match = command.match(/([A-Za-z0-9_./\\:-]+\.(?:py|ps1|sh|js|cjs|mjs|bat|cmd|r|jl))\b/);
+    return match === null ? undefined : match[1];
+  }
+
+  function extractProcessNeedles(command) {
+    const needles = new Set();
+    const commandFlag = /-(?:Command|ArgumentList)\s+(.+)$/i.exec(command);
+    if (commandFlag !== null) {
+      const text = commandFlag[1].replace(/^['"]/, '').replace(/\s*-\w+.*$/, '').trim();
+      if (text.length >= 12) needles.add(text.slice(0, 220));
+    }
+    const quoted = command.match(/['"]([^'"]{12,220})['"]/g) ?? [];
+    for (const item of quoted.slice(0, 3)) needles.add(item.slice(1, -1));
+    if (needles.size === 0 && command.trim().length >= 20) needles.add(command.trim().slice(0, 220));
+    return [...needles].slice(0, 3);
+  }
+
+  function parseWmiDate(value) {
+    if (typeof value !== 'string') return undefined;
+    const epoch = /\/Date\((\d+)\)\//.exec(value);
+    if (epoch !== null) return Number(epoch[1]);
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? undefined : parsed;
+  }
+
+  function runProcess(file, args, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      execFile(file, args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+        if (error !== null && error !== undefined) {
+          reject(error);
+          return;
+        }
+        resolve(stdout ?? '');
+      });
+    });
+  }
+
+  async function tasklistSnapshot() {
+    if (process.platform !== 'win32') return { procs: [], error: 'tasklist is only available on Windows' };
+    try {
+      const output = await runProcess('tasklist', ['/FO', 'CSV', '/NH'], 10000);
+      const procs = [];
+      for (const line of String(output).split(/\r?\n/)) {
+        const match = line.match(/^"([^"]+)","(\d+)"/);
+        if (match === null) continue;
+        const pid = Number(match[2]);
+        procs.push({ pid, parent_pid: undefined, createdAt: undefined, name: match[1], commandline: '' });
+      }
+      return { procs: procs.filter((item) => item.pid !== process.pid && item.pid !== process.ppid), error: undefined };
+    } catch (error) {
+      return { procs: [], error: errorChain(error) };
+    }
+  }
+
+  async function pidAlive(pid) {
+    if (!Number.isFinite(pid) || pid <= 0) return false;
+    try {
+      const output = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command',
+        `if (Get-Process -Id ${Math.round(pid)} -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'GONE' }`], 8000);
+      return String(output).includes('ALIVE');
+    } catch (error) {
+      return false;
+    }
+  }
+
+  async function processSnapshot(force = false) {
+    const now = Date.now();
+    if (!force && now - processCache.at < 5000) return processCache;
+    try {
+      const script = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine | ConvertTo-Json -Compress';
+      const output = await runProcess(process.platform === 'win32' ? 'powershell.exe' : 'ps', process.platform === 'win32'
+        ? ['-NoProfile', '-NonInteractive', '-NoLogo', '-Command', script]
+        : ['-eo', 'pid=,ppid=,lstart=,comm=,args='], 12000);
+      if (typeof output === 'string' && output.trim().length > 0 && process.platform === 'win32') {
+        const parsed = JSON.parse(output.trim());
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const procs = list
+          .map((item) => ({
+            pid: Number(item.ProcessId),
+            parent_pid: Number(item.ParentProcessId),
+            createdAt: parseWmiDate(item.CreationDate),
+            name: typeof item.Name === 'string' ? item.Name : '',
+            commandline: typeof item.CommandLine === 'string' ? item.CommandLine : '',
+          }))
+          .filter((item) => Number.isFinite(item.pid) && item.pid !== process.pid && item.pid !== process.ppid);
+        processCache = { at: Date.now(), procs, error: undefined };
+      } else {
+        processCache = { at: Date.now(), procs: [], error: undefined };
+      }
+    } catch (error) {
+      const fallback = await tasklistSnapshot();
+      processCache = {
+        at: Date.now(),
+        procs: fallback.procs.length > 0 ? fallback.procs : processCache.procs,
+        error: `cim: ${errorChain(error)}${fallback.error === undefined ? ' (tasklist fallback: names only)' : `; tasklist: ${fallback.error}`}`,
+      };
+    }
+    return processCache;
+  }
+
+  async function resolveMatchedProcesses(snapshot, matcher) {
+    if (matcher === undefined) return [];
+    if (Number.isFinite(matcher.pid) && matcher.pid > 0) {
+      const byPid = (snapshot?.procs ?? []).filter((item) => item.pid === matcher.pid);
+      if (byPid.length > 0) return byPid;
+      if (await pidAlive(matcher.pid)) return [{ pid: matcher.pid, parent_pid: undefined, createdAt: undefined, name: '', commandline: '' }];
+      return [];
+    }
+    return matchingProcesses(snapshot, matcher);
+  }
+
+  function matchingProcesses(snapshot, matcher) {
+    if (matcher === undefined || snapshot === undefined) return [];
+    if (Number.isFinite(matcher.pid) && matcher.pid > 0) {
+      const byPid = snapshot.procs.filter((item) => item.pid === matcher.pid);
+      if (byPid.length > 0) return byPid;
+    }
+    const needles = [matcher.cmdline, ...(Array.isArray(matcher.cmdlines) ? matcher.cmdlines : [])]
+      .filter((item) => typeof item === 'string' && item.trim().length >= 6)
+      .map((item) => item.toLowerCase());
+    if (needles.length === 0) return [];
+    const since = Number.isFinite(matcher.since) ? matcher.since : 0;
+    return snapshot.procs.filter((item) => {
+      if (since > 0 && Number.isFinite(item.createdAt) && item.createdAt < since - 120000) return false;
+      const lowered = item.commandline.toLowerCase();
+      // Never match DSH's own tool runner / bridge shell: their command lines embed the
+      // very command text we are searching for.
+      if (lowered.includes('dsh-subprocess-local') || lowered.includes('dsh-codex-bridge')) return false;
+      return needles.some((needle) => lowered.includes(needle));
+    });
+  }
+
+  async function inspectFile(spec) {
+    const filePath = spec.path;
+    const view = { path: filePath, exists: false };
+    if (typeof spec.progressRegex === 'string' && spec.progressRegex.length > 0) view.progress_regex = spec.progressRegex;
+    try {
+      const stat = await fs.promises.stat(filePath);
+      view.exists = true;
+      view.is_dir = stat.isDirectory();
+      view.size = stat.size;
+      view.updated_at = new Date(stat.mtimeMs).toISOString();
+      view.age_seconds = Math.max(0, Math.round((Date.now() - stat.mtimeMs) / 1000));
+      if (!stat.isDirectory() && stat.size > 0 && typeof spec.progressRegex === 'string') {
+        const handle = await fs.promises.open(filePath, 'r');
+        try {
+          const start = Math.max(0, stat.size - 16384);
+          const buffer = Buffer.alloc(stat.size - start);
+          await handle.read(buffer, 0, buffer.length, start);
+          const tail = buffer.toString('utf8');
+          const regex = new RegExp(spec.progressRegex, 'g');
+          let last;
+          let match;
+          while ((match = regex.exec(tail)) !== null) {
+            if (match[0].length > 0) last = match[0];
+            if (regex.lastIndex === match.index) regex.lastIndex += 1;
+          }
+          if (last !== undefined) view.progress = last.trim();
+        } finally {
+          await handle.close();
+        }
+      }
+    } catch (error) {
+      view.error = errorChain(error);
+    }
+    return view;
+  }
+
+  function createWatch(input) {
+    const now = Date.now();
+    const files = Array.isArray(input.files)
+      ? input.files
+        .filter((item) => item !== null && typeof item === 'object' && typeof item.path === 'string' && item.path.trim().length > 0)
+        .map((item) => ({
+          path: absolutePath(item.path, input.cwd),
+          progressRegex: typeof item.progress_regex === 'string' && item.progress_regex.length > 0 ? item.progress_regex : undefined,
+        }))
+      : [];
+    let matcher;
+    if (input.processMatch !== undefined && input.processMatch !== null) {
+      const cmdlines = Array.isArray(input.processMatch.cmdlines)
+        ? input.processMatch.cmdlines.filter((item) => typeof item === 'string')
+        : [];
+      const cmdline = typeof input.processMatch.cmdline === 'string' ? input.processMatch.cmdline : undefined;
+      const pid = Number.isFinite(input.processMatch.pid) ? input.processMatch.pid : undefined;
+      if (cmdline !== undefined || cmdlines.length > 0 || pid !== undefined) {
+        matcher = { cmdline, cmdlines, pid, since: Number.isFinite(input.processMatch.since) ? input.processMatch.since : now - 60000 };
+      }
+    }
+    if (files.length === 0 && matcher === undefined) return undefined;
+    const signature = input.signature ?? `${files.map((item) => item.path).join('|')}#${matcher?.cmdline ?? matcher?.cmdlines?.join('|') ?? ''}#${input.sessionId ?? ''}`;
+    for (const existing of watches.values()) {
+      if (existing.signature === signature && now - existing.createdAt < WATCH_SIGNATURE_TTL_MS) return existing;
+    }
+    const label = files.length > 0 ? files.map((item) => path.basename(item.path)).join(', ') : truncate(matcher?.cmdline ?? matcher?.cmdlines?.[0] ?? 'process', 60);
+    const watch = {
+      id: `watch-${randomUUID()}`,
+      name: typeof input.name === 'string' && input.name.trim().length > 0 ? input.name.trim().slice(0, 120) : `watch ${label}`,
+      kind: input.kind === 'auto' ? 'auto' : 'manual',
+      sessionId: typeof input.sessionId === 'string' ? input.sessionId : undefined,
+      files,
+      processMatch: matcher,
+      launchCallId: typeof input.launchCallId === 'string' ? input.launchCallId : undefined,
+      staleSeconds: Number.isFinite(input.staleSeconds) && input.staleSeconds > 0 ? Math.min(Math.round(input.staleSeconds), 86400) : 120,
+      createdAt: now,
+      lastCheckedAt: undefined,
+      lastState: undefined,
+      lastProgress: new Map(),
+      signature,
+    };
+    watches.set(watch.id, watch);
+    while (watches.size > WATCH_LIMIT) {
+      const oldest = [...watches.values()].sort((left, right) => left.createdAt - right.createdAt)[0];
+      watches.delete(oldest.id);
+    }
+    return watch;
+  }
+
+  function detectBackgroundLaunch(sessionId, data) {
+    try {
+      if (settings.observeAll !== true) return;
+      const toolName = typeof data?.name === 'string' ? data.name : '';
+      const command = toolCommand(toolName, data?.arguments);
+      if (typeof command !== 'string' || command.length === 0 || !BACKGROUND_MARKERS.test(command)) return;
+      const record = observed.get(sessionId);
+      const cwd = record?.cwd ?? settings.defaultCwd ?? process.cwd();
+      const files = extractLaunchFiles(command).map((filePath) => ({ path: absolutePath(filePath, cwd) }));
+      const script = extractScript(command);
+      const matcher = script === undefined
+        ? { cmdlines: extractProcessNeedles(command) }
+        : { cmdline: script };
+      const watch = createWatch({
+        kind: 'auto',
+        sessionId,
+        cwd,
+        name: `${toolName.length > 0 ? toolName : 'shell'}: ${truncate(script ?? command, 60)}`,
+        files,
+        processMatch: matcher,
+        launchCallId: typeof data?.callId === 'string' ? data.callId : undefined,
+        staleSeconds: 180,
+      });
+      if (watch !== undefined && record !== undefined) {
+        pushObservedEvent(record, 'watch/auto', { watch_id: watch.id, name: watch.name, files: files.length });
+      }
+    } catch (error) {
+      ctx.logger.warn(`dsh-codex-bridge: background launch detection failed: ${errorChain(error)}`);
+    }
+  }
+
+  function augmentWatchFromToolResult(watch, text) {
+    if (typeof text !== 'string' || text.length === 0) return;
+    let changed = false;
+    if (watch.processMatch !== undefined && Number.isFinite(watch.processMatch.pid) !== true) {
+      const pidMatch = text.match(/\b(?:PID|ProcessId)\s*[:=]\s*(\d{2,10})/i);
+      if (pidMatch !== null) {
+        watch.processMatch.pid = Number(pidMatch[1]);
+        watch.processMatch.since = Math.min(watch.processMatch.since ?? Date.now(), Date.now());
+        changed = true;
+      }
+    }
+    const pathMatches = text.match(/[A-Za-z]:\\[^"'\r\n<>|*?]+?\.(?:log|txt|json|jsonl|ndjson|csv|out|err|tsv|yaml|yml)\b/g);
+    if (Array.isArray(pathMatches)) {
+      for (const candidate of pathMatches.slice(0, 6)) {
+        const filePath = candidate.trim();
+        if (filePath.length === 0) continue;
+        if (watch.files.some((item) => item.path.toLowerCase() === filePath.toLowerCase())) continue;
+        watch.files.push({ path: filePath });
+        changed = true;
+      }
+    }
+    if (changed) watch.updatedAt = Date.now();
+  }
+
+  async function watchStatus(watch) {
+    const snapshot = await processSnapshot();
+    const procs = await resolveMatchedProcesses(snapshot, watch.processMatch);
+    const files = [];
+    for (const spec of watch.files) {
+      const view = await inspectFile(spec);
+      const previous = watch.lastProgress.get(spec.path);
+      if (typeof view.progress === 'string') {
+        view.changed_since_last_check = previous !== undefined && previous !== view.progress;
+        watch.lastProgress.set(spec.path, view.progress);
+      }
+      files.push(view);
+    }
+    const age = (view) => (Number.isFinite(view.age_seconds) ? view.age_seconds : Number.POSITIVE_INFINITY);
+    const freshFiles = files.filter((view) => view.exists === true && age(view) <= watch.staleSeconds);
+    const anyFile = files.some((view) => view.exists === true);
+    let state;
+    if (procs.length > 0) state = 'running';
+    else if (freshFiles.length > 0) state = 'recent_activity';
+    else if (anyFile) state = 'stalled';
+    else state = 'unknown';
+    watch.lastState = state;
+    watch.lastCheckedAt = Date.now();
+    return {
+      id: watch.id,
+      name: watch.name,
+      kind: watch.kind,
+      state,
+      session_id: watch.sessionId ?? null,
+      created_at: new Date(watch.createdAt).toISOString(),
+      last_checked_at: new Date(watch.lastCheckedAt).toISOString(),
+      stale_seconds: watch.staleSeconds,
+      process: procs.slice(0, 3).map((item) => ({ pid: item.pid, name: item.name, commandline: preview(item.commandline, 300) })),
+      process_scan_error: snapshot.error === undefined ? null : preview(snapshot.error, 300),
+      files,
+      summary: watchSummary(state, procs, files, watch.staleSeconds, snapshot.error),
+    };
+  }
+
+  function watchSummary(state, procs, files, staleSeconds, scanError) {
+    const parts = [];
+    if (procs.length > 0) {
+      parts.push(`process running: ${procs.slice(0, 2).map((item) => `${item.name || 'process'}(${item.pid})`).join(', ')}${procs.length > 2 ? ` +${procs.length - 2}` : ''}`);
+    } else {
+      parts.push('no matching process');
+    }
+    if (state !== 'running' && typeof scanError === 'string' && scanError.length > 0) {
+      parts.push(`process scan limited: ${preview(scanError, 120)}`);
+    }
+    const newest = files
+      .filter((view) => view.exists === true)
+      .sort((left, right) => (left.age_seconds ?? 1e9) - (right.age_seconds ?? 1e9))[0];
+    if (newest !== undefined) {
+      parts.push(`${path.basename(newest.path)} updated ${newest.age_seconds}s ago${typeof newest.progress === 'string' ? ` (${newest.progress})` : ''}`);
+    }
+    if (state === 'recent_activity') parts.push('files still updating, process not matched');
+    if (state === 'stalled') parts.push(`stalled: no file update for more than ${staleSeconds}s`);
+    return parts.join('; ');
+  }
+
+  async function listWatches(includeStatus) {
+    const records = [...watches.values()].sort((left, right) => right.createdAt - left.createdAt);
+    if (includeStatus !== true) return records.map((watch) => watchViewSummary(watch));
+    return Promise.all(records.map((watch) => watchStatus(watch)));
+  }
+
+  function watchViewSummary(watch) {
+    return {
+      id: watch.id,
+      name: watch.name,
+      kind: watch.kind,
+      state: watch.lastState ?? 'unknown',
+      session_id: watch.sessionId ?? null,
+      created_at: new Date(watch.createdAt).toISOString(),
+      last_checked_at: watch.lastCheckedAt === undefined ? null : new Date(watch.lastCheckedAt).toISOString(),
+    };
+  }
+
+  //#endregion
+
+  //#region dsh managed jobs
+
+  /**
+   * DSH's own background-job ledger (`ctx.jobs`), as seen by the bridge.
+   * Registrations come from session events (always available), live progress
+   * and output from the jobs service (when the deployment registers it).
+   */
+  const managedJobs = new Map();
+  const MANAGED_JOB_LIMIT = 400;
+
+  function jobsService() {
+    try {
+      return ctx.get('jobs');
+    } catch {
+      return undefined;
+    }
+  }
+
+  function registerManagedJob(data) {
+    if (typeof data?.jobId !== 'string') return;
+    const existing = managedJobs.get(data.jobId);
+    managedJobs.set(data.jobId, {
+      jobId: data.jobId,
+      owner: data.owner,
+      kind: data.kind,
+      label: data.label,
+      startedAt: data.startedAt,
+      toolCall: data.toolCall,
+      status: 'running',
+      finishedAt: undefined,
+      detail: undefined,
+      progress: existing?.progress,
+      lastEventAt: Date.now()
+    });
+    if (managedJobs.size > MANAGED_JOB_LIMIT) {
+      const oldest = [...managedJobs.values()].sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0))[0];
+      if (oldest !== undefined) managedJobs.delete(oldest.jobId);
+    }
+  }
+
+  function settleManagedJob(data) {
+    if (typeof data?.jobId !== 'string') return;
+    const existing = managedJobs.get(data.jobId);
+    if (existing === undefined) {
+      managedJobs.set(data.jobId, {
+        jobId: data.jobId,
+        owner: data.owner,
+        kind: data.kind,
+        label: data.label,
+        startedAt: data.startedAt,
+        toolCall: data.toolCall,
+        status: data.status ?? 'completed',
+        finishedAt: data.finishedAt,
+        detail: data.detail,
+        progress: undefined,
+        lastEventAt: Date.now()
+      });
+      return;
+    }
+    existing.status = data.status ?? 'completed';
+    existing.finishedAt = data.finishedAt;
+    existing.detail = data.detail;
+    existing.progress = undefined;
+    existing.lastEventAt = Date.now();
+  }
+
+  /**
+   * A session's events only reach the bridge while its log stays open, so a
+   * job can look live after it already settled. Ask the registry when it is
+   * present; the record is ours to keep either way.
+   */
+  function reconcileManagedJob(job) {
+    if (!jobIsLive(job)) return;
+    const service = jobsService();
+    if (service === undefined || job.removed === true) return;
+    try {
+      const view = service.get(job.jobId, job.owner);
+      if (view === undefined) return;
+      job.status = view.status;
+      job.progress = view.progress;
+      job.finishedAt = view.finishedAt;
+      job.detail = view.detail;
+    } catch {
+      // removed or fenced: keep the last known state
+    }
+  }
+
+  function managedJobText(job) {    const service = jobsService();
+    if (service === undefined) return undefined;
+    try {
+      const view = service.get(job.jobId, job.owner);
+      const output = view?.output;
+      if (output === undefined) return undefined;
+      const from = Math.max(output.earliest ?? 0, (output.total ?? 0) - 12000);
+      const chunk = service.readAt(job.jobId, from, job.owner);
+      const text = (chunk?.chunks ?? []).map((c) => c?.text ?? '').join('');
+      return text === '' ? undefined : capText(text, 12000);
+    } catch {
+      return undefined;
+    }
+  }
+
+  const TERMINAL_JOB_STATUS = new Set(['completed', 'killed', 'failed']);
+
+  function jobIsLive(job) {
+    if (job.finishedAt !== undefined) return false;
+    return !TERMINAL_JOB_STATUS.has(job.status);
+  }
+
+  function managedJobView(job, options = {}) {
+    const view = {
+      job_id: job.jobId,
+      kind: job.kind,
+      label: job.label,
+      owner_session: job.owner,
+      status: job.status,
+      running: jobIsLive(job),
+      progress: job.progress,
+      detail: job.detail,
+      started_at: job.startedAt === undefined ? undefined : new Date(job.startedAt).toISOString(),
+      finished_at: job.finishedAt === undefined ? undefined : new Date(job.finishedAt).toISOString()
+    };
+    if (options.text === true) {
+      const text = managedJobText(job);
+      if (text !== undefined) view.text = text;
+    }
+    return view;
+  }
+
+  function listManagedJobs(params = {}) {
+    let list = [...managedJobs.values()];
+    if (typeof params.session === 'string') list = list.filter((job) => job.owner === params.session);
+    const liveOnly = params.live === true;
+    if (liveOnly) list = list.filter((job) => jobIsLive(job));
+    list.sort((a, b) => {
+      const aLive = jobIsLive(a) ? 1 : 0;
+      const bLive = jobIsLive(b) ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      return (b.startedAt ?? 0) - (a.startedAt ?? 0);
+    });
+    const limit = Math.max(1, Math.min(Number(params.limit) || 30, 200));
+    for (const job of list.slice(0, 20)) reconcileManagedJob(job);
+    return list.slice(0, limit).map((job) => managedJobView(job, { text: false }));
+  }
 
   //#region task lifecycle
 
@@ -1206,6 +1795,9 @@ export function apply(ctx, config = {}) {
         ctx.logger.warn(`dsh-codex-bridge: status session scan failed: ${errorChain(error)}`);
       }
     }
+    for (const job of managedJobs.values()) {
+      if (jobIsLive(job)) reconcileManagedJob(job);
+    }
     return {
       ok: true,
       service: 'dsh-codex-bridge',
@@ -1230,6 +1822,24 @@ export function apply(ctx, config = {}) {
         running: runningSessions.size,
         running_sessions: [...runningSessions.values()].slice(0, 10),
         observe_all: settings.observeAll,
+      },
+      watches: {
+        total: watches.size,
+        running: [...watches.values()].filter((watch) => watch.lastState === 'running').length,
+        active: [...watches.values()].filter((watch) => watch.lastState === 'running' || watch.lastState === 'recent_activity').length,
+        items: [...watches.values()]
+          .sort((left, right) => right.createdAt - left.createdAt)
+          .slice(0, 10)
+          .map((watch) => watchViewSummary(watch)),
+      },
+      jobs: {
+        available: jobsService() !== undefined,
+        total: managedJobs.size,
+        live: [...managedJobs.values()].filter((job) => jobIsLive(job)).length,
+        live_jobs: [...managedJobs.values()]
+          .filter((job) => jobIsLive(job))
+          .slice(0, 10)
+          .map((job) => managedJobView(job)),
       },
       default_model: activeModel({ model: null }),
     };
@@ -1460,6 +2070,102 @@ export function apply(ctx, config = {}) {
       return;
     }
 
+    if (pathname === '/v1/watches' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, watches: await listWatches(true) });
+      return;
+    }
+
+    if (pathname === '/v1/watches' && req.method === 'POST') {
+      const body = await readBody(req);
+      const watch = createWatch({
+        kind: 'manual',
+        name: body?.name,
+        sessionId: typeof body?.session_id === 'string' ? body.session_id : undefined,
+        cwd: typeof body?.cwd === 'string' ? body.cwd : undefined,
+        files: Array.isArray(body?.files) ? body.files : [],
+        processMatch: body?.process !== null && typeof body?.process === 'object' ? body.process : undefined,
+        staleSeconds: body?.stale_seconds,
+      });
+      if (watch === undefined) {
+        sendJson(res, 400, { ok: false, error: 'provide files: [{path, progress_regex?}] and/or process: {cmdline | cmdlines[] | pid}' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, watch: await watchStatus(watch) });
+      return;
+    }
+
+    const watchMatch = /^\/v1\/watches\/([^/]+)$/.exec(pathname);
+    if (watchMatch !== null) {
+      const watchId = decodeURIComponent(watchMatch[1]);
+      const watch = watches.get(watchId);
+      if (watch === undefined) {
+        sendJson(res, 404, { ok: false, error: `unknown watch id ${watchId}` });
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, { ok: true, watch: await watchStatus(watch) });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        watches.delete(watchId);
+        sendJson(res, 200, { ok: true, deleted: watchId });
+        return;
+      }
+    }
+
+    if (pathname === '/v1/jobs' && req.method === 'GET') {
+      const params = queryParams(url);
+      const session = typeof params.session === 'string' ? params.session : undefined;
+      const response = {
+        ok: true,
+        available: jobsService() !== undefined,
+        jobs: listManagedJobs({
+          session,
+          live: params.live === '1',
+          limit: params.limit,
+        }),
+      };
+      sendJson(res, 200, response);
+      return;
+    }
+
+    const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
+    if (jobMatch !== null) {
+      const jobId = decodeURIComponent(jobMatch[1]);
+      const job = managedJobs.get(jobId);
+      if (job === undefined) {
+        sendJson(res, 404, { ok: false, error: `unknown job id ${jobId}` });
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, { ok: true, job: managedJobView(job, { text: true }) });
+        return;
+      }
+    }
+
+    const jobCancelMatch = /^\/v1\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+    if (jobCancelMatch !== null && req.method === 'POST') {
+      const jobId = decodeURIComponent(jobCancelMatch[1]);
+      const job = managedJobs.get(jobId);
+      const service = jobsService();
+      if (job === undefined) {
+        sendJson(res, 404, { ok: false, error: `unknown job id ${jobId}` });
+        return;
+      }
+      if (service === undefined) {
+        sendJson(res, 503, { ok: false, error: 'the DSH jobs service is not registered in this deployment' });
+        return;
+      }
+      const body = await readBody(req);
+      try {
+        const result = service.kill(jobId, job.owner, body?.reason ?? 'cancelled from Codex');
+        sendJson(res, 200, { ok: true, job_id: jobId, result });
+      } catch (error) {
+        sendJson(res, 409, { ok: false, error: errorChain(error) });
+      }
+      return;
+    }
+
     sendJson(res, 404, { ok: false, error: `no route for ${req.method} ${pathname}` });
   }
 
@@ -1549,6 +2255,49 @@ export function apply(ctx, config = {}) {
       ctx.on('approval/request', handleApprovalRequest),
     ];
     startServer();
+    const jobService = jobsService();
+    if (jobService !== undefined && typeof jobService.events?.subscribe === 'function') {
+      try {
+        disposers.push(jobService.events.subscribe({ owners: 'all' }, (event) => {
+          try {
+            const view = event?.job;
+            if (view === undefined || typeof view.id !== 'string') return;
+            if (event.type === 'removed') {
+              const record = managedJobs.get(view.id);
+              if (record !== undefined) {
+                record.removed = true;
+                record.status = view.status;
+                record.finishedAt = view.finishedAt;
+                record.lastEventAt = Date.now();
+              }
+              return;
+            }
+            const record = managedJobs.get(view.id);
+            if (record === undefined) {
+              registerManagedJob({
+                jobId: view.id,
+                owner: view.owner,
+                kind: view.kind,
+                label: view.label,
+                startedAt: view.startedAt,
+                toolCall: undefined
+              });
+            }
+            const current = managedJobs.get(view.id);
+            if (current === undefined) return;
+            current.status = view.status;
+            current.progress = view.progress;
+            current.finishedAt = view.finishedAt;
+            current.detail = view.detail;
+            current.lastEventAt = Date.now();
+          } catch {
+            // observer must never break the jobs registry
+          }
+        }));
+      } catch (error) {
+        ctx.logger.warn(`dsh-codex-bridge: could not subscribe to the jobs registry: ${errorChain(error)}`);
+      }
+    }
     return () => {
       stopServer();
       for (const dispose of disposers) {
@@ -1573,6 +2322,8 @@ export function apply(ctx, config = {}) {
       tasks.clear();
       taskBySession.clear();
       observed.clear();
+      watches.clear();
+      managedJobs.clear();
     };
   }, 'dsh-codex-bridge.server');
 }

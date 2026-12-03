@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-03
+
+### Added
+
+- **DSH managed jobs, live.** The bridge now subscribes to DSH's job registry
+  (`ctx.jobs`) and to the `job/registered` / `job/settled` session events, so
+  background work that outlives the tool call is visible from Codex:
+  - `dsh_jobs` — list jobs (live `running` / `stopping`, plus finished), per session;
+  - `dsh_job` — one job with status, progress, detail and the tail of its output;
+  - `dsh_job_cancel` — stop a job.
+- **Background watches** (developed for 1.2.0, first shipped here). `dsh_watch` (add / list /
+  status / remove) tracks a detached script by its progress file (`progress_regex`) and/or
+  its process command line, reporting `running`, `recent_activity`, `stalled` or `unknown`
+  with the last progress value; shell launches through `Start-Process`, `nohup`,
+  `schtasks /create` or `systemd-run` are detected automatically.
+- HTTP: `GET|POST /v1/watches`, `GET|DELETE /v1/watches/:id`; `/v1/status` lists watches.
+- HTTP: `GET /v1/jobs`, `GET /v1/jobs/:id`, `POST /v1/jobs/:id/cancel`;
+  `/v1/status` reports the job ledger; `dsh_session` warns when a session is idle but
+  its jobs are still running.
+- `scripts/e2e-jobs.mjs`: a real background job (registered by a bridge task) is listed,
+  read, cancelled and confirmed settled.
+
+### Changed
+
+- Settled jobs stay in the ledger (marked finished) instead of disappearing, so a job
+  can still be read after it ends; records are reconciled against the job registry when
+  a session's events stop flowing.
+- `dsh_status` and `dsh_session` distinguish "session idle" from "nothing is running".
+
 ## [Unreleased]
 
 ## [1.1.0] - 2026-12-03

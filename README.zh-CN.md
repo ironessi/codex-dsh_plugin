@@ -48,7 +48,7 @@ DSH 启动后确认桥活着：
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.1.0  port=45871
+# ok  service=dsh-codex-bridge  version=1.3.0  port=45871
 ```
 
 ### 2. Codex 侧（插件）
@@ -72,7 +72,7 @@ codex mcp list
 # dsh   C:\Program Files\nodejs\node.exe   …\server\index.mjs   enabled
 ```
 
-对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.1.0 — ok on port 45871` 即成功。
+对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.3.0 — ok on port 45871` 即成功。
 
 卸载：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
@@ -95,7 +95,7 @@ codex mcp list
 ## 不只是桥任务：看见 DSH 里的全部会话
 
 从 v1.1.0 起，DSH 侧插件会观察 DSH 进程内的**所有**会话——包括你直接在 DSH 桌面应用里开的那些。
-这补上了最常见的盲区：Codex 不再只看得到自己发起的任务。
+这补上了最常见的盲区：Codex 不再只看得到自己发起的任务。从 v1.3.0 起，它还会读 DSH 的**受管作业**（managed job）账本——训练脚本、开发服务器、脱离工具调用的后台 shell 这类"活过工具返回"的后台工作，也会带着实时状态、进度行和输出尾巴持续可见。
 
 | MCP 工具 | 作用 |
 | --- | --- |
@@ -109,6 +109,10 @@ codex mcp list
 | `dsh_session` | 按会话 id 读取任意会话（DSH 界面开的、桥开的都行），可阻塞等待其跑完 |
 | `dsh_session_events` | 只取某会话的事件尾巴（轮次开始/结束、工具调用/结果、审批、错误），适合反复轮询进度 |
 | `dsh_cancel_session` | 按会话 id 取消任意会话的当前轮 |
+| `dsh_jobs` | 列出 DSH **受管作业**（在跑的 `running`/`stopping`，以及已结束的），可按会话过滤 |
+| `dsh_job` | 单个作业：状态、进度、细节、输出尾巴 |
+| `dsh_job_cancel` | 停掉一个受管作业 |
+| `dsh_watch` | 为文件（可带 `progress_regex`）和/或进程加**后台观察**，用于 DSH 没包装成受管作业的活 |
 | `dsh_status` / `dsh_health` | 连通性检查、默认模型、任务计数、当前在跑的会话 |
 
 任务结果包含：状态（`starting`/`running`/`completed`/`error`/`cancelled`/`interrupted`）、
@@ -116,6 +120,20 @@ codex mcp list
 
 已经结束的会话会从 DSH 会话日志里回读，所以 `dsh_session` 事后也能给出标题和最后的回答——
 "那个实验到底跑了什么"这类问题事后也查得到。
+
+### 后台工作：会话空闲 ≠ 已经停了
+
+DSH 会话变成 `idle` 只说明它的这一轮结束了，它启动的作业还在跑。从 v1.3.0 起，桥会订阅
+DSH 的作业注册表以及 `job/registered` / `job/settled` 会话事件，所以"还在不在跑"由作业
+账本回答，而不是靠会话状态猜：
+
+- `dsh_jobs {session_id: "session-…", live: true}` —— 某会话在跑的作业
+- `dsh_job {job_id: "pwsh-…"}` —— 状态、进度、细节，以及作业输出的最后一段
+- `dsh_job_cancel {job_id: "pwsh-…"}` —— 直接从 Codex 停掉它
+
+对于**不是**受管作业的后台进程，用 `dsh_watch`：指向日志/进度文件并给出 `progress_regex`
+（例如 `(\d+/\d+)`），再给出进程命令行；桥会报告 `running`、`recent_activity`、
+`stalled` 或 `unknown`，而不是让你对着会话状态猜。
 
 ## HTTP API（DSH Host 插件）
 
@@ -133,6 +151,12 @@ codex mcp list
 | GET | `/v1/sessions?cwd=…&running=1&text=1&tail=20&limit=30` | 全部 DSH 会话：实时状态、标题、轮数/工具数、可选事件尾巴 |
 | GET | `/v1/sessions/:id?wait=1&timeout_seconds=…&text=1&tail=20` | 单个会话（任意来源）；`wait=1` 时阻塞到跑完 |
 | POST | `/v1/sessions/:id/cancel` | 取消任意会话的当前轮 |
+| GET | `/v1/jobs?session=…&live=1&limit=50` | 受管作业列表，在跑的在前 |
+| GET | `/v1/jobs/:id` | 单个作业：状态、进度、输出尾巴 |
+| POST | `/v1/jobs/:id/cancel` | 停掉作业 |
+| GET | `/v1/watches` | 后台观察列表（带实时状态） |
+| POST | `/v1/watches` | 新建观察（`name`、`files`、`progress_regex`、`process`、`stale_seconds`、`session_id`） |
+| GET \| DELETE | `/v1/watches/:id` | 读取或删除单个观察 |
 
 `POST /v1/tasks` 请求体：
 
@@ -183,6 +207,8 @@ npm test                      # 离线 MCP 协议测试（node --test，不需�
 node scripts/e2e-bridge.cjs   # 对运行中的 DSH 桥做端到端（会创建真实会话）
 node scripts/e2e-async.cjs    # 异步 / continue / cancel 流程
 node scripts/e2e-session-observe.cjs  # 实时与历史会话观察、按会话 id 取消
+node scripts/e2e-watch.mjs    # 后台观察：脱离进程 + 进度文件
+node scripts/e2e-jobs.mjs     # 受管作业：实时状态、细节、取消
 node scripts/mcp-smoke.mjs <codex-plugin\server\index.mjs 的绝对路径>
 ```
 
@@ -202,6 +228,8 @@ uninstall.ps1            卸载
 
 | 版本 | 日期 | 要点 |
 | --- | --- | --- |
+| [v1.3.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.0) | 2026-12-03 | DSH **受管作业**：`dsh_jobs` / `dsh_job` / `dsh_job_cancel`，带实时状态、进度和输出尾巴——会话空闲不再被当成"停了" |
+
 | [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | 看见**全部** DSH 会话：`dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`，带实时状态、标题、轮数/工具数 |
 | [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | `config.toml` 注册幂等化（`lib/codex-config.ps1`），新增安装器回归测试 |
 | [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | 会话创建回退、安装脚本 UTF-8 无 BOM、完善中英文文档 |
@@ -212,6 +240,7 @@ uninstall.ps1            卸载
 ## 路线图
 
 - [x] 观察 DSH 桌面端直接开的会话（v1.1.0）
+- [x] 跟踪 DSH 受管作业与文件/进程观察，覆盖后台工作（v1.3.0）
 - [ ] 等 Codex 提供 `codex plugin` / 图形化 marketplace 后接入一键安装
 - [ ] `dsh_task` 订阅式进度通知，Codex 不用轮询
 - [ ] 按任务粒度的 token 权限与审计日志
