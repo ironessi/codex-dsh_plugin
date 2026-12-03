@@ -1,6 +1,6 @@
-// MCP stdio smoke test for codex-plugin/server/index.mjs.
+// MCP stdio smoke test for codex-plugin/server/index.mjs (v1.1.0).
 // Sends real JSON-RPC frames over stdin and prints the responses.
-// Usage: node scripts\mcp-smoke.mjs
+// Usage: node scripts\mcp-smoke.mjs [absolute path to server\index.mjs]
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import process from 'node:process';
@@ -39,33 +39,90 @@ const waitFor = async (id, timeoutMs = 120_000) => {
   throw new Error(`no response for id ${id}`);
 };
 
+let nextId = 100;
+const call = async (name, args, timeoutMs) => {
+  const id = nextId++;
+  send({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+  const response = await waitFor(id, timeoutMs);
+  const text = response.result?.content?.[0]?.text ?? JSON.stringify(response.error ?? response.result);
+  return { id, text, isError: response.result?.isError === true };
+};
+
+const checks = [];
+const check = (name, ok, detail) => {
+  checks.push({ name, ok });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail === undefined ? '' : ` — ${detail}`}`);
+};
+
 (async () => {
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0.0.0' } } });
   const init = await waitFor(1);
   console.log('initialize:', init.result.serverInfo.name, init.result.serverInfo.version, 'tools=', init.result.capabilities.tools !== undefined);
+  check('server advertises version 1.1.0', init.result.serverInfo.version === '1.1.0', init.result.serverInfo.version);
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const list = await waitFor(2);
-  console.log('tools:', list.result.tools.map((tool) => tool.name).join(', '));
+  const toolNames = list.result.tools.map((tool) => tool.name);
+  console.log('tools:', toolNames.join(', '));
+  check('12 tools exposed', toolNames.length === 12, `${toolNames.length} tools`);
+  for (const name of ['dsh_session', 'dsh_session_events', 'dsh_cancel_session']) {
+    check(`tool ${name} present`, toolNames.includes(name));
+  }
 
-  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'dsh_status', arguments: {} } });
-  const status = await waitFor(3);
-  console.log('dsh_status:', status.result.isError === true ? 'ERROR ' + status.result.content[0].text.slice(0, 300) : status.result.content[0].text.split('\n')[0]);
+  const status = await call('dsh_status', {});
+  check('dsh_status ok', !status.isError && status.text.includes('DSH bridge'));
+  console.log('  ' + status.text.split('\n').slice(0, 6).join('\n  '));
 
-  send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'dsh_run_task', arguments: { prompt: 'Reply with exactly MCP-E2E-OK and nothing else.', cwd: process.cwd(), auto_approve: true, timeout_seconds: 180, max_chars: 2000 } } });
-  const run = await waitFor(4, 240_000);
-  const text = run.result.content[0].text;
-  console.log('dsh_run_task isError:', run.result.isError === true);
-  console.log(text.split('\n').filter((line) => line.includes('DSH task') || line.includes('session:') || line.includes('MCP-E2E-OK')).join('\n'));
+  const sessions = await call('dsh_sessions', { limit: 5, include_text: false });
+  check('dsh_sessions ok', !sessions.isError && sessions.text.includes('session-'));
+  console.log('  ' + sessions.text.split('\n').slice(0, 8).join('\n  '));
+  const sessionId = (sessions.text.match(/session-[0-9a-f-]{36}/) ?? [])[0];
+  check('dsh_sessions exposes a session id', typeof sessionId === 'string');
 
-  send({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'dsh_health', arguments: {} } });
-  const health = await waitFor(5);
-  console.log('dsh_health:', health.result.content[0].text);
+  if (sessionId !== undefined) {
+    const one = await call('dsh_session', { session_id: sessionId, wait: false, include_text: true });
+    check('dsh_session ok', !one.isError && one.text.includes(sessionId), one.text.split('\n')[0]);
+    const events = await call('dsh_session_events', { session_id: sessionId, tail: 5 });
+    check('dsh_session_events ok', !events.isError, (events.text.split('\n').find((line) => line.trim().startsWith('- ')) ?? '').slice(0, 120));
+  }
 
+  const run = await call('dsh_run_task', {
+    prompt: 'Use the pwsh tool to run exactly: Start-Sleep -Seconds 45 ; then reply CANCELLED-PROBE. Do not skip the sleep.',
+    cwd: process.cwd(),
+    auto_approve: true,
+    wait: false,
+    timeout_seconds: 60,
+    max_chars: 800,
+  }, 120_000);
+  const taskSessionId = (run.text.match(/session:\s*(session-[0-9a-f-]{36})/) ?? [])[1];
+  check('dsh_run_task(wait=false) returns a session id', typeof taskSessionId === 'string', run.text.split('\n')[0]);
+
+  if (taskSessionId !== undefined) {
+    let live = false;
+    for (let attempt = 0; attempt < 15 && !live; attempt += 1) {
+      const probe = await call('dsh_session', { session_id: taskSessionId, wait: false, include_text: false });
+      live = probe.text.includes('[running]');
+      if (!live) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    if (live) {
+      const cancel = await call('dsh_cancel_session', { session_id: taskSessionId });
+      check('dsh_cancel_session ok', !cancel.isError && cancel.text.includes(taskSessionId), cancel.text.split('\n').slice(0, 3).join(' | '));
+      const after = await call('dsh_session', { session_id: taskSessionId, wait: true, timeout_seconds: 40 });
+      check('cancelled session settles to a terminal state', after.text.includes('[idle]') || after.text.includes('cancelled'), after.text.split('\n')[0]);
+    } else {
+      console.log('SKIP  live cancel — probe task finished before it was observed running');
+    }
+  }
+
+  const health = await call('dsh_health', {});
+  check('dsh_health ok', !health.isError && health.text.includes('ok'));
+
+  const failed = checks.filter((item) => !item.ok);
+  console.log(`\n${checks.length - failed.length}/${checks.length} MCP smoke checks passed`);
   child.stdin.end();
   child.kill();
-  process.exit(0);
+  process.exit(failed.length === 0 ? 0 : 1);
 })().catch((error) => {
   console.error('SMOKE FAILED:', error.message);
   child.kill();

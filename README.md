@@ -1,11 +1,13 @@
 # codex-dsh-bridge
 
-**Let OpenAI Codex hand real tasks to DeepSeek Harness (DSH) — and get the result back.**
+**Let OpenAI Codex hand real tasks to DeepSeek Harness (DSH) — and watch everything DSH is doing.**
 
 Codex can start a DSH task, wait for it or poll it, continue the *same* DSH session with
-follow-ups, list the DSH sessions it can resume, and cancel running work. Every task runs
-inside a genuine, persisted DSH session, so it shows up in the DSH GUI, can use DSH tools
-with DSH approvals, and survives restarts.
+follow-ups, list the DSH sessions it can resume, and cancel running work. Since v1.1.0 it
+also sees sessions **you** start in the DSH desktop app: titles, live state, per-session
+turn/tool counters and an event tail. Every task runs inside a genuine, persisted DSH
+session, so it shows up in the DSH GUI, can use DSH tools with DSH approvals, and
+survives restarts.
 
 [![CI](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ironessi/codex-dsh_plugin?label=release&color=blue)](https://github.com/ironessi/codex-dsh_plugin/releases)
@@ -21,7 +23,7 @@ flowchart LR
   end
   B -- "stdio (MCP)" --> C["codex-dsh-bridge<br/>Codex plugin · zero-dependency MCP server"]
   C -- "HTTP + Bearer token<br/>127.0.0.1 only" --> D["dsh-codex-bridge<br/>DSH Host plugin"]
-  D -- "ctx.agents.create / resume" --> E["Real DSH session<br/>(visible & resumable in the DSH app)"]
+  D -- "ctx.agents.create / resume<br/>+ session observation" --> E["Real DSH sessions<br/>(bridge tasks and GUI-started work)"]
 ```
 
 ## Why a bridge plugin
@@ -54,7 +56,7 @@ After DSH starts, check that the bridge is alive:
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.0.2  port=45871
+# ok  service=dsh-codex-bridge  version=1.1.0  port=45871
 ```
 
 ### 2. Codex side (the plugin)
@@ -82,7 +84,7 @@ codex mcp list
 ```
 
 Ask Codex: *"check the DSH bridge with dsh_status"* — you should see
-`DSH bridge dsh-codex-bridge v1.0.2 — ok on port 45871`.
+`DSH bridge dsh-codex-bridge v1.1.0 — ok on port 45871`.
 
 Uninstall Codex side: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
@@ -98,6 +100,16 @@ Just talk to Codex, or name the tools explicitly:
 
 > Which DSH sessions can you resume for this workspace?
 
+> What is running in DSH right now? Watch the `train-v3` session and tell me when it finishes.
+
+> Cancel the stuck session in `C:\work\project`.
+
+## Seeing everything in DSH, not just bridge tasks
+
+Since v1.1.0 the DSH-side plugin observes **every** session in the DSH process — including
+the ones *you* start in the DSH desktop app. That closes the usual blind spot: Codex no
+longer only sees tasks it started itself.
+
 | MCP tool | What it does |
 | --- | --- |
 | `dsh_run_task` | Start a DSH task (new session, or an existing resumable `session_id`); `wait` until it finishes or `timeout_seconds` elapses |
@@ -106,12 +118,19 @@ Just talk to Codex, or name the tools explicitly:
 | `dsh_task_list` | List tasks known to the bridge |
 | `dsh_continue_task` | Send a follow-up instruction to the **same** DSH session |
 | `dsh_cancel_task` | Cancel a running task |
-| `dsh_sessions` | List resumable DSH sessions for a workspace |
-| `dsh_status` / `dsh_health` | Connectivity and version check |
+| `dsh_sessions` | List **all** DSH sessions (`running: true` for live ones) with title, cwd, live state, turn/tool counters and last activity |
+| `dsh_session` | Read one session by id — GUI-started or bridge-started — optionally blocking while it runs |
+| `dsh_session_events` | Cheap event tail of one session (turn starts/ends, tool calls/results, approvals, errors) for progress polling |
+| `dsh_cancel_session` | Cancel the live turn of any session by id |
+| `dsh_status` / `dsh_health` | Connectivity check, default model, task counts, currently running sessions |
 
 Task results contain: state (`starting` / `running` / `completed` / `error` / `cancelled`
 / `interrupted`), session id, model, turn count, tool calls with args/result previews,
 `waiting_for_approval` and idle duration.
+
+Sessions that are not running any more are read back from the DSH session log, so
+`dsh_session` still returns their title and last answer — the "what was that experiment
+doing?" case works after the fact too.
 
 ## HTTP API (DSH Host plugin)
 
@@ -123,10 +142,12 @@ All routes require `Authorization: Bearer <token>` except `/health`.
 | GET | `/v1/status` | Bridge version, port, default model, task counts |
 | GET | `/v1/tasks?limit=50` | Task list (newest first) |
 | POST | `/v1/tasks?wait=1&timeout_seconds=…` | Create and run a task |
-| GET | `/v1/tasks/:id?wait=1&timeout_seconds=…` | Task detail / wait for terminal state |
+| GET | `/v1/tasks/:id?wait=1&timeout_seconds=…` | Task detail / wait for terminal state (accepts a `session-…` id too) |
 | POST | `/v1/tasks/:id/continue` | Follow-up instruction in the same session |
 | POST | `/v1/tasks/:id/cancel` | Cancel the task |
-| GET | `/v1/sessions?cwd=…&limit=…` | Resumable sessions from `<DSH_HOME>/sessions` |
+| GET | `/v1/sessions?cwd=…&running=1&text=1&tail=20&limit=30` | All DSH sessions: live state, title, counters, optional event tail |
+| GET | `/v1/sessions/:id?wait=1&timeout_seconds=…&text=1&tail=20` | One session (any origin); blocks while running when `wait=1` |
+| POST | `/v1/sessions/:id/cancel` | Cancel the live turn of any session |
 
 `POST /v1/tasks` body:
 
@@ -178,9 +199,10 @@ All routes require `Authorization: Bearer <token>` except `/health`.
 
 ```powershell
 npm test                      # offline MCP protocol tests (node --test, no DSH needed)
-node scripts/e2e-bridge.cjs   # end-to-end against the running DSH bridge (creates a real session)
-node scripts/e2e-async.cjs    # async / continue / cancel flows
-node scripts/mcp-smoke.mjs <abs path to codex-plugin\server\index.mjs>
+node scripts\e2e-bridge.cjs   # end-to-end against the running DSH bridge (creates a real session)
+node scripts\e2e-async.cjs    # async / continue / cancel flows
+node scripts\e2e-session-observe.cjs  # live + historical session observation, cancel by session id
+node scripts\mcp-smoke.mjs <abs path to codex-plugin\server\index.mjs>
 ```
 
 Layout:
@@ -199,6 +221,7 @@ uninstall.ps1            remove them again
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | See **every** DSH session: `dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`, live state + titles + counters for GUI-started work |
 | [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | Idempotent `config.toml` registration (`lib/codex-config.ps1`), installer regression test |
 | [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | Session create-fallback, UTF-8-without-BOM install scripts, Chinese/English docs |
 | [v1.0.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.0) | 2026-12-02 | First public release: DSH Host bridge + Codex MCP plugin + installers |
@@ -207,6 +230,7 @@ See the [full changelog](CHANGELOG.md) for details.
 
 ## Roadmap
 
+- [x] observe sessions started directly in the DSH desktop app (v1.1.0)
 - [ ] one-click install through `codex plugin` / a Codex UI marketplace entry, once that surface ships
 - [ ] `dsh_task` streaming notifications so Codex can react to progress instead of polling
 - [ ] per-task token scoping and an audit log

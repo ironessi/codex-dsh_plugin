@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-03
+
+### Added
+
+- **See every DSH session, not just bridge tasks.** The host plugin now observes every
+  session in the DSH process (bridge-created *and* sessions started directly in the DSH
+  desktop app) and exposes titles, live state, turn/tool counters, pending tools,
+  approvals and an event tail:
+  - `dsh_sessions` — list all sessions, `running: true` for live ones, optional event tail;
+  - `dsh_session` — read one session by id, optionally blocking while it runs;
+  - `dsh_session_events` — cheap event tail for progress polling;
+  - `dsh_cancel_session` — cancel the live turn of any session by id.
+- HTTP: `GET /v1/sessions`, `GET /v1/sessions/:id?wait=1&timeout_seconds=…`,
+  `POST /v1/sessions/:id/cancel`; `/v1/tasks/:id` now also accepts `session-…` ids.
+- `/v1/status` reports observed/running session counts and the running sessions.
+- Historical sessions (finished in the GUI) are hydrated from the DSH session log, so
+  `dsh_session` still returns their title and last answer after the fact.
+- `scripts/e2e-session-observe.cjs`: live + historical session observation probe
+  (running detection, title, cancel by session id, unknown id 404).
+
+### Changed
+
+- `dsh_sessions` now returns all sessions with live state instead of only resumable
+  persisted ids; `dsh_status` output includes the observed-session counters.
+- Cancelling a bridge task through `POST /v1/sessions/:id/cancel` now settles the task as
+  `cancelled` (was `interrupted`).
+- `scripts/mcp-smoke.mjs` covers the 12 tools including a live cancel attempt.
+
 ## [1.0.2] - 2026-12-02
 
 ### Fixed

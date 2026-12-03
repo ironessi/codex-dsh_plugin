@@ -110,6 +110,9 @@ test('tools/list exposes the full DSH tool set with schemas', async () => {
     'dsh_continue_task',
     'dsh_cancel_task',
     'dsh_sessions',
+    'dsh_session',
+    'dsh_session_events',
+    'dsh_cancel_session',
     'dsh_status',
     'dsh_health',
   ];
@@ -130,6 +133,14 @@ test('dsh_health fails with guidance when no bridge is discoverable', async () =
     const response = await client.request('tools/call', { name: 'dsh_health', arguments: {} });
     assert.equal(response.result.isError, true);
     assert.match(response.result.content[0].text, /discovery file/);
+  });
+});
+
+test('dsh_session requires a session id before touching the bridge', async () => {
+  await withServer(async (client) => {
+    const response = await client.request('tools/call', { name: 'dsh_session', arguments: {} });
+    assert.equal(response.result.isError, true);
+    assert.match(response.result.content[0].text, /session_id/);
   });
 });
 

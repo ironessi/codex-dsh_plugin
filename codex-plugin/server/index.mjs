@@ -19,7 +19,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 
 const SERVER_NAME = 'dsh-codex-bridge';
-const SERVER_VERSION = '1.0.2';
+const SERVER_VERSION = '1.1.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const DEBUG = process.env.DSH_CODEX_BRIDGE_DEBUG === '1';
 
@@ -140,8 +140,7 @@ function formatSeconds(ms) {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function formatTask(task, { maxChars = 12_000, includeTools = true } = {}) {
-  const lines = [];
+function formatTask(task, { maxChars = 12_000, includeTools = true } = {}) {  const lines = [];
   const state = String(task.state ?? 'unknown');
   lines.push(`DSH task ${task.task_id} — ${state}${task.error ? ` (${String(task.error).slice(0, 600)})` : ''}`);
   lines.push(`session: ${task.session_id}`);
@@ -178,6 +177,80 @@ function formatTask(task, { maxChars = 12_000, includeTools = true } = {}) {
       lines.push(bullet);
       if (call.args_preview) lines.push(`  args: ${shorten(call.args_preview, 300)}`);
       if (call.result_preview) lines.push(`  result: ${shorten(call.result_preview, 400)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatAgo(ts) {
+  if (typeof ts !== 'number' || ts <= 0) return 'unknown';
+  const diff = Date.now() - ts;
+  if (diff < 0) return 'just now';
+  if (diff < 60_000) return `${Math.round(diff / 1000)}s ago`;
+  if (diff < 3_600_000) return `${Math.round(diff / 60_000)}m ago`;
+  return `${Math.round(diff / 3_600_000)}h ago`;
+}
+
+function formatSessionList(sessions) {
+  if (!Array.isArray(sessions) || sessions.length === 0) return 'No DSH sessions match that query.';
+  return sessions.map((session) => {
+    const facts = [];
+    if (typeof session.turns === 'number' && session.turns > 0) facts.push(`turns ${session.turns}`);
+    if (typeof session.tool_calls === 'number' && session.tool_calls > 0) facts.push(`tools ${session.tool_calls}`);
+    if (session.waiting_for_approval) facts.push('WAITING FOR APPROVAL');
+    if (session.error) facts.push('error');
+    const title = session.title ?? (session.origin === 'bridge' ? 'bridge task' : 'untitled');
+    return `- ${session.session_id} [${session.state}] ${title} — ${session.cwd ?? 'no cwd'}`
+      + `${facts.length > 0 ? ` · ${facts.join(' · ')}` : ''}`
+      + ` · updated ${formatAgo(session.updated_at)}`
+      + `${session.task_id ? ` · task ${session.task_id}` : ''}`;
+  }).join('\n');
+}
+
+function formatSession(session, { maxChars = 12_000 } = {}) {
+  const lines = [];
+  const state = String(session.state ?? 'unknown');
+  const title = session.title ?? (session.origin === 'bridge' ? 'bridge task' : 'untitled session');
+  lines.push(`DSH session ${session.session_id} — ${state}${state === 'running' ? ' (live turn in progress)' : ''} — ${title}`);
+  lines.push(`origin: ${session.origin ?? 'external'}${session.task_id ? ` · bridge task ${session.task_id}` : ''}`);
+  lines.push(`cwd: ${session.cwd ?? 'unknown'}`);
+  const facts = [];
+  if (typeof session.turns === 'number') facts.push(`turns ${session.turns}`);
+  if (typeof session.tool_calls === 'number') facts.push(`tool calls ${session.tool_calls}${session.failed_tool_calls ? ` (${session.failed_tool_calls} failed)` : ''}`);
+  if (typeof session.approvals === 'number' && session.approvals > 0) facts.push(`approvals ${session.approvals}`);
+  if (typeof session.user_messages === 'number' && session.user_messages > 0) facts.push(`user messages ${session.user_messages}`);
+  if (session.last_event) facts.push(`last event ${session.last_event} at ${new Date(session.last_event_at ?? Date.now()).toLocaleTimeString()}`);
+  if (facts.length > 0) lines.push(facts.join(' · '));
+  if (Array.isArray(session.pending_tools) && session.pending_tools.length > 0) {
+    lines.push(`in-flight tool(s): ${session.pending_tools.map((item) => item.name).join(', ')}`);
+  }
+  if (session.waiting_for_approval) {
+    lines.push(`⚠ waiting for a DSH approval prompt: ${session.waiting_for_approval.tool ?? 'tool'}. Approve it in the DSH GUI, or continue with auto_approve: true.`);
+  }
+  if (session.error) lines.push(`error: ${String(session.error).slice(0, 600)}`);
+  if (state === 'running') {
+    lines.push(`still running: call dsh_session {session_id: "${session.session_id}", wait: true} to block for the result, or dsh_session_events to peek at progress, dsh_cancel_session to stop it.`);
+  } else if (session.origin === 'bridge') {
+    lines.push(`finished: the full bridge task record is available via dsh_task {task_id: "${session.task_id}"}.`);
+  } else {
+    lines.push('external session: you can continue it with dsh_send_task {session_id: "..."} or watch it with dsh_session/dsh_session_events.');
+  }
+  const text = typeof session.final_text === 'string' && session.final_text.trim().length > 0
+    ? session.final_text.trim()
+    : (typeof session.text === 'string' ? session.text.trim() : '');
+  if (text.length > 0) {
+    lines.push('');
+    lines.push('--- assistant output ---');
+    lines.push(shorten(text, maxChars));
+  }
+  if (Array.isArray(session.recent_events) && session.recent_events.length > 0) {
+    lines.push('');
+    lines.push('--- recent events (oldest first) ---');
+    for (const event of session.recent_events) {
+      const at = event.at ? new Date(event.at).toLocaleTimeString() : '';
+      const detail = event.detail && typeof event.detail === 'object' ? event.detail : {};
+      const bits = [detail.name, detail.reason, detail.turn !== undefined ? `turn ${detail.turn}` : '', detail.failed ? 'FAILED' : '', detail.preview].filter(Boolean);
+      lines.push(`- ${at} ${event.type}${bits.length > 0 ? ` · ${bits.join(' · ')}` : ''}`);
     }
   }
   return lines.join('\n');
@@ -305,13 +378,58 @@ const TOOLS = [
   },
   {
     name: 'dsh_sessions',
-    description: 'List persisted DSH sessions (optionally for one working directory). Session ids can be passed to dsh_run_task / dsh_send_task as session_id to reuse them.',
+    description:
+      'List DSH sessions — including sessions the user started directly in the DSH desktop app, not only tasks sent through this bridge. Each row shows live state, title, cwd, turn/tool counters and last activity. Use dsh_session to read one in full, dsh_session_events for the live event tail, dsh_cancel_session to stop it, or dsh_send_task with its session_id to continue it.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: { type: 'string', description: 'Only sessions for this absolute directory.' },
+        running: { type: 'boolean', description: 'Only sessions with a live turn right now.' },
+        include_text: { type: 'boolean', description: 'Include the latest assistant text for every session (default false).' },
+        tail: { type: 'integer', minimum: 0, maximum: 100, description: 'Include this many recent events per session (default 0).' },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum sessions to list (default 20).' },
       },
+    },
+  },
+  {
+    name: 'dsh_session',
+    description:
+      'Read one DSH session (GUI-started or bridge-started): state, title, cwd, per-session turn/tool/approval counters, in-flight tools, error, latest assistant text and recent events. With wait: true (default) it blocks while the session has a live turn, then returns the finished result — this is how you watch a task the user started in the DSH desktop app.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'DSH session id, e.g. from dsh_sessions or dsh_status.' },
+        wait: { type: 'boolean', description: 'Block until the session is idle (default true).' },
+        timeout_seconds: { type: 'integer', minimum: 1, maximum: 900, description: 'Maximum wait (default 300).' },
+        include_text: { type: 'boolean', description: 'Include assistant text (default true).' },
+        tail: { type: 'integer', minimum: 0, maximum: 200, description: 'Recent events to include (default 20).' },
+        max_chars: { type: 'integer', minimum: 1000, maximum: 200000, description: 'Cap on assistant text (default 12000).' },
+      },
+      required: ['session_id'],
+    },
+  },
+  {
+    name: 'dsh_session_events',
+    description:
+      'Return only the recent event tail of a DSH session (turn starts/ends, tool calls/results, approvals, errors) without assistant text. Cheap way to see live progress of a background task: call it repeatedly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'DSH session id.' },
+        tail: { type: 'integer', minimum: 1, maximum: 200, description: 'Number of recent events (default 40).' },
+      },
+      required: ['session_id'],
+    },
+  },
+  {
+    name: 'dsh_cancel_session',
+    description: 'Cancel the live turn of any DSH session running in this DSH process (GUI-started or bridge-started). The session and its history are kept.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session_id: { type: 'string', description: 'DSH session id to cancel.' },
+      },
+      required: ['session_id'],
     },
   },
   {
@@ -421,13 +539,67 @@ async function callTool(name, args) {
       const limit = optionalInt(args, 'limit', 20, 1, 100);
       const search = new URLSearchParams({ limit: String(limit) });
       if (typeof args?.cwd === 'string' && args.cwd.length > 0) search.set('cwd', args.cwd);
+      if (args?.running === true) search.set('running', '1');
+      if (args?.include_text === true) search.set('text', '1');
+      const tail = optionalInt(args, 'tail', 0, 0, 100);
+      if (tail > 0) search.set('tail', String(tail));
       const payload = await bridgeRequest('GET', `/v1/sessions?${search.toString()}`);
-      if (!Array.isArray(payload.sessions) || payload.sessions.length === 0) {
-        return asTextResult('No persisted DSH sessions found for that query.');
+      return asTextResult(formatSessionList(payload.sessions));
+    }
+    case 'dsh_session': {
+      const sessionId = requireString(args, 'session_id');
+      const wait = args?.wait !== false;
+      const timeout = optionalInt(args, 'timeout_seconds', 300, 1, 900);
+      const includeText = args?.include_text !== false;
+      const tail = optionalInt(args, 'tail', 20, 0, 200);
+      const query = new URLSearchParams({ text: includeText ? '1' : '0', tail: String(tail) });
+      if (wait) {
+        query.set('wait', '1');
+        query.set('timeout_seconds', String(timeout));
       }
-      return asTextResult(payload.sessions.map((session) => (
-        `- ${session.session_id}${session.live ? ' [live]' : ''} — ${session.title ?? 'untitled'} (${session.cwd ?? 'no cwd'})${session.task_id ? ` task ${session.task_id}` : ''}`
-      )).join('\n'));
+      const payload = await bridgeRequest(
+        'GET',
+        `/v1/sessions/${encodeURIComponent(sessionId)}?${query.toString()}`,
+        { timeoutMs: (wait ? timeout + 45 : 30) * 1000 },
+      );
+      return asTextResult(formatSession(payload.session, { maxChars: optionalInt(args, 'max_chars', 12_000, 1000, 200000) }));
+    }
+    case 'dsh_session_events': {
+      const sessionId = requireString(args, 'session_id');
+      const tail = optionalInt(args, 'tail', 40, 1, 200);
+      const query = new URLSearchParams({ text: '0', tail: String(tail) });
+      const payload = await bridgeRequest('GET', `/v1/sessions/${encodeURIComponent(sessionId)}?${query.toString()}`, { timeoutMs: 30_000 });
+      const session = payload.session ?? {};
+      const lines = [
+        `DSH session ${sessionId} — ${session.state ?? 'unknown'}${session.title ? ` — ${session.title}` : ''}`,
+        `turns ${session.turns ?? 0} · tools ${session.tool_calls ?? 0} · in-flight ${Array.isArray(session.pending_tools) ? session.pending_tools.length : 0} · updated ${formatAgo(session.updated_at)}`,
+      ];
+      if (session.waiting_for_approval) lines.push(`⚠ waiting for approval: ${session.waiting_for_approval.tool ?? 'tool'}`);
+      if (session.error) lines.push(`error: ${String(session.error).slice(0, 400)}`);
+      lines.push('');
+      if (Array.isArray(session.recent_events) && session.recent_events.length > 0) {
+        for (const event of session.recent_events) {
+          const at = event.at ? new Date(event.at).toLocaleTimeString() : '';
+          const detail = event.detail && typeof event.detail === 'object' ? event.detail : {};
+          const bits = [
+            detail.name,
+            detail.reason,
+            detail.turn !== undefined ? `turn ${detail.turn}` : '',
+            detail.failed ? 'FAILED' : '',
+            detail.preview,
+            detail.error,
+          ].filter(Boolean);
+          lines.push(`- ${at} ${event.type}${bits.length > 0 ? ` · ${bits.join(' · ')}` : ''}`);
+        }
+      } else {
+        lines.push('(no events observed yet for this session in this DSH process)');
+      }
+      return asTextResult(lines.join('\n'));
+    }
+    case 'dsh_cancel_session': {
+      const sessionId = requireString(args, 'session_id');
+      const payload = await bridgeRequest('POST', `/v1/sessions/${encodeURIComponent(sessionId)}/cancel`, { body: {} });
+      return asTextResult(`Cancelled DSH session ${sessionId}.\n${formatSession(payload.session ?? {}, { maxChars: 2000 })}`);
     }
     case 'dsh_status': {
       const payload = await bridgeRequest('GET', '/v1/status');
@@ -442,6 +614,16 @@ async function callTool(name, args) {
         for (const agent of payload.live_agents.slice(0, 15)) {
           lines.push(`  - ${agent.session_id} [${agent.status}] ${agent.cwd ?? ''}`);
         }
+      }
+      const observed = payload.sessions ?? {};
+      lines.push(`observed DSH sessions: ${observed.observed ?? 0} (running ${observed.running ?? 0})`);
+      if (Array.isArray(observed.running_sessions) && observed.running_sessions.length > 0) {
+        lines.push('running right now — watch with dsh_session_events / dsh_session:');
+        for (const session of observed.running_sessions) {
+          lines.push(`  - ${session.session_id} ${session.title ?? '(untitled)'} · turns ${session.turns ?? 0} · pending tools ${session.pending_tools ?? 0}`);
+        }
+      } else {
+        lines.push('nothing is running right now (this includes tasks the user started in the DSH desktop app).');
       }
       return asTextResult(lines.join('\n'));
     }
@@ -472,7 +654,8 @@ function sendError(id, code, message, data) {
 
 const INSTRUCTIONS = [
   'DeepSeek Harness (DSH) bridge: this server delegates work to the local DSH desktop app, where a separate agent runs each task in a real persisted session (visible in the DSH GUI).',
-  'Use dsh_run_task for one-shot work that should finish within a few minutes; use dsh_send_task + dsh_task to poll for longer work; use dsh_continue_task to keep a session\'s context; dsh_cancel_task to stop; dsh_sessions to find reusable sessions.',
+  'Two ways to work: (a) tasks you launch — dsh_run_task for short work, dsh_send_task + dsh_task to poll, dsh_continue_task to keep a session\'s context, dsh_cancel_task to stop; (b) everything else in DSH — dsh_sessions lists ALL sessions including ones the user started in the desktop app, dsh_session reads one (wait: true blocks for the result), dsh_session_events shows live progress, dsh_cancel_session stops a live turn, and dsh_send_task with a session_id continues an existing session.',
+  'Check dsh_status first when the user asks "what is DSH doing": it reports every observed session and what is running right now, not only bridge tasks.',
   'Always pass an absolute cwd for repository work so the DSH agent operates in the intended project. Unattended runs may block on DSH approval prompts: pass auto_approve: true when the user has authorized that, otherwise surface "waiting_for_approval" to the user.',
 ].join(' ');
 

@@ -1,10 +1,11 @@
 # codex-dsh-bridge（中文说明）
 
-**让 OpenAI Codex 把真实任务交给 DeepSeek Harness（DSH）执行，并把结果拿回来。**
+**让 OpenAI Codex 把真实任务交给 DeepSeek Harness（DSH）执行，并看见 DSH 里发生的一切。**
 
 Codex 可以启动 DSH 任务、等待或轮询结果、在**同一个** DSH 会话里继续追加指令、列出可恢复的
-DSH 会话、取消正在跑的任务。每个任务都跑在真实的、持久化的 DSH 会话里：在 DSH 图形界面里可见、
-可接管，会用到 DSH 的工具与审批，重启后仍可恢复。
+DSH 会话、取消正在跑的任务。从 v1.1.0 起，它也能看见你直接在 DSH 桌面应用里开的会话：
+标题、实时状态、每个会话的轮数/工具数与事件尾巴。每个任务都跑在真实的、持久化的 DSH 会话里：
+在 DSH 图形界面里可见、可接管，会用到 DSH 的工具与审批，重启后仍可恢复。
 
 [![CI](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/ironessi/codex-dsh_plugin/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ironessi/codex-dsh_plugin?label=release&color=blue)](https://github.com/ironessi/codex-dsh_plugin/releases)
@@ -19,7 +20,7 @@ flowchart LR
   end
   B -- "stdio (MCP)" --> C["codex-dsh-bridge<br/>Codex 插件 · 零依赖 MCP server"]
   C -- "HTTP + Bearer token<br/>仅 127.0.0.1" --> D["dsh-codex-bridge<br/>DSH Host 插件"]
-  D -- "ctx.agents.create / resume" --> E["真实 DSH 会话<br/>（DSH 应用内可见、可恢复）"]
+  D -- "ctx.agents.create / resume<br/>+ 会话观察" --> E["真实 DSH 会话<br/>（桥任务与 GUI 开的活）"]
 ```
 
 ## 为什么必须做成两个插件
@@ -47,7 +48,7 @@ DSH 启动后确认桥活着：
 ```powershell
 Get-Content $env:USERPROFILE\.dsh\codex-bridge.json
 Invoke-RestMethod http://127.0.0.1:45871/health
-# ok  service=dsh-codex-bridge  version=1.0.2  port=45871
+# ok  service=dsh-codex-bridge  version=1.1.0  port=45871
 ```
 
 ### 2. Codex 侧（插件）
@@ -71,7 +72,7 @@ codex mcp list
 # dsh   C:\Program Files\nodejs\node.exe   …\server\index.mjs   enabled
 ```
 
-对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.0.2 — ok on port 45871` 即成功。
+对 Codex 说"用 dsh_status 检查 DSH 桥"，看到 `DSH bridge dsh-codex-bridge v1.1.0 — ok on port 45871` 即成功。
 
 卸载：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
@@ -87,6 +88,15 @@ codex mcp list
 
 > 这个工作区有哪些 DSH 会话可以恢复？
 
+> DSH 里现在在跑什么？盯着 `train-v3` 那个会话，跑完告诉我。
+
+> 把 `C:\work\project` 里卡住的会话停掉。
+
+## 不只是桥任务：看见 DSH 里的全部会话
+
+从 v1.1.0 起，DSH 侧插件会观察 DSH 进程内的**所有**会话——包括你直接在 DSH 桌面应用里开的那些。
+这补上了最常见的盲区：Codex 不再只看得到自己发起的任务。
+
 | MCP 工具 | 作用 |
 | --- | --- |
 | `dsh_run_task` | 新建 DSH 任务（新会话，或指定可恢复的 `session_id`）；`wait` 等完成，或按 `timeout_seconds` 超时返回 |
@@ -95,11 +105,17 @@ codex mcp list
 | `dsh_task_list` | 列出桥里的任务 |
 | `dsh_continue_task` | 在**同一个** DSH 会话里追加指令 |
 | `dsh_cancel_task` | 取消正在跑的任务 |
-| `dsh_sessions` | 列出某工作区可恢复的 DSH 会话 |
-| `dsh_status` / `dsh_health` | 连通性与版本检查 |
+| `dsh_sessions` | 列出**全部** DSH 会话（`running: true` 只看在跑的），带标题、cwd、实时状态、轮数/工具数、最后活动时间 |
+| `dsh_session` | 按会话 id 读取任意会话（DSH 界面开的、桥开的都行），可阻塞等待其跑完 |
+| `dsh_session_events` | 只取某会话的事件尾巴（轮次开始/结束、工具调用/结果、审批、错误），适合反复轮询进度 |
+| `dsh_cancel_session` | 按会话 id 取消任意会话的当前轮 |
+| `dsh_status` / `dsh_health` | 连通性检查、默认模型、任务计数、当前在跑的会话 |
 
 任务结果包含：状态（`starting`/`running`/`completed`/`error`/`cancelled`/`interrupted`）、
 会话 id、模型、轮数、工具调用（参数与结果摘要）、是否 `waiting_for_approval`、空闲时长。
+
+已经结束的会话会从 DSH 会话日志里回读，所以 `dsh_session` 事后也能给出标题和最后的回答——
+"那个实验到底跑了什么"这类问题事后也查得到。
 
 ## HTTP API（DSH Host 插件）
 
@@ -111,10 +127,12 @@ codex mcp list
 | GET | `/v1/status` | 桥版本、端口、默认模型、任务计数 |
 | GET | `/v1/tasks?limit=50` | 任务列表（新的在前） |
 | POST | `/v1/tasks?wait=1&timeout_seconds=…` | 创建并执行任务 |
-| GET | `/v1/tasks/:id?wait=1&timeout_seconds=…` | 任务详情／等待进入终态 |
+| GET | `/v1/tasks/:id?wait=1&timeout_seconds=…` | 任务详情／等待进入终态（也接受 `session-…` id） |
 | POST | `/v1/tasks/:id/continue` | 同一会话追加指令 |
 | POST | `/v1/tasks/:id/cancel` | 取消任务 |
-| GET | `/v1/sessions?cwd=…&limit=…` | `<DSH_HOME>/sessions` 中的可恢复会话 |
+| GET | `/v1/sessions?cwd=…&running=1&text=1&tail=20&limit=30` | 全部 DSH 会话：实时状态、标题、轮数/工具数、可选事件尾巴 |
+| GET | `/v1/sessions/:id?wait=1&timeout_seconds=…&text=1&tail=20` | 单个会话（任意来源）；`wait=1` 时阻塞到跑完 |
+| POST | `/v1/sessions/:id/cancel` | 取消任意会话的当前轮 |
 
 `POST /v1/tasks` 请求体：
 
@@ -164,6 +182,7 @@ codex mcp list
 npm test                      # 离线 MCP 协议测试（node --test，不需要 DSH 在跑）
 node scripts/e2e-bridge.cjs   # 对运行中的 DSH 桥做端到端（会创建真实会话）
 node scripts/e2e-async.cjs    # 异步 / continue / cancel 流程
+node scripts/e2e-session-observe.cjs  # 实时与历史会话观察、按会话 id 取消
 node scripts/mcp-smoke.mjs <codex-plugin\server\index.mjs 的绝对路径>
 ```
 
@@ -183,6 +202,7 @@ uninstall.ps1            卸载
 
 | 版本 | 日期 | 要点 |
 | --- | --- | --- |
+| [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | 看见**全部** DSH 会话：`dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`，带实时状态、标题、轮数/工具数 |
 | [v1.0.2](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.2) | 2026-12-02 | `config.toml` 注册幂等化（`lib/codex-config.ps1`），新增安装器回归测试 |
 | [v1.0.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.1) | 2026-12-02 | 会话创建回退、安装脚本 UTF-8 无 BOM、完善中英文文档 |
 | [v1.0.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.0.0) | 2026-12-02 | 首个公开版本：DSH Host 桥 + Codex MCP 插件 + 安装脚本 |
@@ -191,6 +211,7 @@ uninstall.ps1            卸载
 
 ## 路线图
 
+- [x] 观察 DSH 桌面端直接开的会话（v1.1.0）
 - [ ] 等 Codex 提供 `codex plugin` / 图形化 marketplace 后接入一键安装
 - [ ] `dsh_task` 订阅式进度通知，Codex 不用轮询
 - [ ] 按任务粒度的 token 权限与审计日志

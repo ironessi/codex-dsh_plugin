@@ -22,7 +22,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 export const name = 'dsh-codex-bridge';
 export const inject = ['agents'];
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PORT_ATTEMPTS = 20;
 const TERMINAL_STATES = new Set(['completed', 'error', 'cancelled', 'interrupted']);
@@ -34,6 +34,7 @@ export function apply(ctx, config = {}) {
     host: typeof config.host === 'string' && config.host.length > 0 ? config.host : '127.0.0.1',
     port: Number.isInteger(config.port) && config.port > 0 ? config.port : Number(process.env.DSH_CODEX_BRIDGE_PORT || 45871),
     autoApprove: config.autoApprove === true,
+    observeAll: config.observeAll !== false,
     defaultCwd: typeof config.defaultCwd === 'string' && config.defaultCwd.length > 0
       ? config.defaultCwd
       : os.homedir(),
@@ -50,6 +51,10 @@ export function apply(ctx, config = {}) {
   const tasks = new Map();
   /** @type {Map<string, string>} sessionId -> latest taskId */
   const taskBySession = new Map();
+  /** @type {Map<string, any>} sessionId -> observed DSH session (includes GUI-started ones) */
+  const observed = new Map();
+  const OBSERVATION_LIMIT = 400;
+  const OBSERVATION_TEXT_CAP = 16000;
 
   const token = typeof process.env.DSH_CODEX_BRIDGE_TOKEN === 'string' && process.env.DSH_CODEX_BRIDGE_TOKEN.length >= 16
     ? process.env.DSH_CODEX_BRIDGE_TOKEN
@@ -277,6 +282,493 @@ export function apply(ctx, config = {}) {
       }));
     }
     return view;
+  }
+
+  //#endregion
+
+  //#region session observation
+  // The bridge runs inside the DSH host, so it can observe every session the
+  // user drives from the desktop GUI, not only the sessions it launched itself.
+
+  function capText(text, limit = OBSERVATION_TEXT_CAP) {
+    if (typeof text !== 'string' || text.length === 0) return undefined;
+    if (text.length <= limit) return text;
+    return `…[truncated ${text.length - limit} chars]…\n${text.slice(text.length - limit)}`;
+  }
+
+  function agentOfSession(sessionId) {
+    return ctx.agents.get(sessionId);
+  }
+
+  function observationOf(sessionId) {
+    let record = observed.get(sessionId);
+    if (record !== undefined) return record;
+    record = {
+      sessionId,
+      known: false,
+      title: undefined,
+      titleSource: undefined,
+      cwd: undefined,
+      createdAt: undefined,
+      updatedAt: Date.now(),
+      headerOrigin: undefined,
+      state: 'idle',
+      activeTurn: undefined,
+      turns: 0,
+      toolCalls: 0,
+      failedToolCalls: 0,
+      approvals: 0,
+      userMessages: 0,
+      seq: 0,
+      lastEvent: undefined,
+      lastEventAt: undefined,
+      lastAssistantAt: undefined,
+      lastUserAt: undefined,
+      pendingTools: new Map(),
+      waitingApproval: undefined,
+      recent: [],
+      text: '',
+      finalText: '',
+      error: undefined,
+    };
+    observed.set(sessionId, record);
+    if (observed.size > OBSERVATION_LIMIT) evictObservations();
+    return record;
+  }
+
+  function evictObservations() {
+    const candidates = [...observed.values()]
+      .filter((record) => record.state !== 'running' && taskForSession(record.sessionId) === undefined)
+      .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    for (const record of candidates.slice(OBSERVATION_LIMIT)) observed.delete(record.sessionId);
+  }
+
+  function pushObservedEvent(record, type, detail) {
+    record.seq = (record.seq ?? 0) + 1;
+    record.recent.push({
+      seq: record.seq,
+      type,
+      at: Date.now(),
+      ...(detail === undefined ? {} : { detail }),
+    });
+    if (record.recent.length > 240) record.recent.splice(0, record.recent.length - 240);
+  }
+
+  function observedView(record, options = {}) {
+    const task = taskForSession(record.sessionId);
+    const liveAgent = agentOfSession(record.sessionId);
+    const liveRunning = liveAgent !== undefined && liveAgent.status === 'running';
+    const pending = [...record.pendingTools.values()].map((item) => ({ name: item.name, started_at: item.startedAt }));
+    const state = record.state === 'running' || liveRunning ? 'running' : record.state;
+    return {
+      session_id: record.sessionId,
+      title: record.title ?? null,
+      title_source: record.titleSource ?? null,
+      origin: task !== undefined ? 'bridge' : (record.headerOrigin ?? 'external'),
+      state,
+      ready: state !== 'running',
+      cwd: record.cwd ?? null,
+      created_at: record.createdAt ?? null,
+      updated_at: record.updatedAt ?? null,
+      user_messages: record.userMessages,
+      turns: record.turns,
+      tool_calls: record.toolCalls,
+      failed_tool_calls: record.failedToolCalls,
+      approvals: record.approvals,
+      pending_tools: pending,
+      waiting_for_approval: record.waitingApproval ?? null,
+      last_event: record.lastEvent ?? null,
+      last_event_at: record.lastEventAt ?? null,
+      last_assistant_at: record.lastAssistantAt ?? null,
+      error: record.error ?? null,
+      task_id: task?.taskId ?? null,
+      ...(options.text === true ? { text: capText(record.text) ?? null, final_text: capText(record.finalText) ?? null } : {}),
+      ...(options.tail > 0 ? { recent_events: record.recent.slice(-options.tail) } : {}),
+    };
+  }
+
+  function handleObservedEvent(session, event) {
+    if (settings.observeAll !== true || session === undefined || session === null) return;
+    const sessionId = typeof session.id === 'string' ? session.id : undefined;
+    if (sessionId === undefined) return;
+    try {
+      const record = observationOf(sessionId);
+      record.known = true;
+      if (record.cwd === undefined) record.cwd = session.header?.cwd;
+      if (record.createdAt === undefined) record.createdAt = session.header?.createdAt;
+      const task = taskForSession(sessionId);
+      if (record.title === undefined && task !== undefined) record.title = task.title;
+      record.updatedAt = Date.now();
+      record.lastEvent = event.type;
+      record.lastEventAt = Date.now();
+      const data = event.data ?? {};
+      switch (event.type) {
+        case 'turn/start': {
+          record.state = 'running';
+          record.activeTurn = data.turn;
+          record.turns += 1;
+          pushObservedEvent(record, 'turn/start', { turn: data.turn });
+          break;
+        }
+        case 'turn/end': {
+          record.state = 'idle';
+          record.activeTurn = undefined;
+          const kind = data.reason?.kind ?? 'completed';
+          if (kind === 'error') record.error = data.reason?.error?.message ?? 'turn failed';
+          pushObservedEvent(record, 'turn/end', {
+            turn: data.turn,
+            reason: kind,
+            ...(kind === 'error' ? { error: record.error } : {}),
+          });
+          break;
+        }
+        case 'assistant/message': {
+          const blocks = Array.isArray(data.message?.content) ? data.message.content : [];
+          const text = blocks
+            .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('');
+          if (text.length > 0) {
+            record.text = capText(`${record.text}\n\n${text}`.trim(), 40000) ?? text;
+            record.finalText = capText(text.trim()) ?? '';
+            record.lastAssistantAt = Date.now();
+          }
+          pushObservedEvent(record, 'assistant/message', { turn: data.turn, step: data.step, preview: preview(text, 240) });
+          break;
+        }
+        case 'tool/call': {
+          record.toolCalls += 1;
+          record.pendingTools.set(String(data.callId), { name: data.name, startedAt: Date.now() });
+          pushObservedEvent(record, 'tool/call', { call_id: data.callId, name: data.name });
+          break;
+        }
+        case 'tool/result': {
+          const callId = data.message?.source?.callId ?? data.message?.toolCallId ?? data.callId;
+          const pending = callId === undefined ? undefined : record.pendingTools.get(String(callId));
+          if (callId !== undefined) record.pendingTools.delete(String(callId));
+          const failed = data.message?.isError === true;
+          if (failed) record.failedToolCalls += 1;
+          pushObservedEvent(record, 'tool/result', { call_id: callId, name: pending?.name, failed });
+          break;
+        }
+        case 'user/message': {
+          record.userMessages += 1;
+          record.lastUserAt = Date.now();
+          if (record.title === undefined) {
+            const blocks = Array.isArray(data.content) ? data.content : [];
+            const text = blocks
+              .filter((block) => block?.type === 'text')
+              .map((block) => block.text)
+              .join(' ')
+              .trim();
+            if (text.length > 0) record.title = text.replace(/\s+/g, ' ').slice(0, 90);
+          }
+          pushObservedEvent(record, 'user/message', {});
+          break;
+        }
+        case 'session/title': {
+          if (typeof data.title === 'string' && data.title.trim().length > 0) {
+            record.title = data.title.trim();
+            record.titleSource = data.source ?? null;
+          }
+          break;
+        }
+        case 'working-directory/change': {
+          if (typeof data.cwd === 'string' && data.cwd.length > 0) record.cwd = data.cwd;
+          break;
+        }
+        case 'approval/asked': {
+          record.approvals += 1;
+          record.waitingApproval = { id: data.id, tool: data.toolName, call_id: data.callId };
+          pushObservedEvent(record, 'approval/asked', { id: data.id, tool: data.toolName });
+          break;
+        }
+        case 'approval/decided': {
+          record.waitingApproval = undefined;
+          break;
+        }
+        default:
+          break;
+      }
+    } catch (error) {
+      // Observation must never break foreign sessions.
+      try {
+        ctx.logger.warn(`dsh-codex-bridge: observation failed: ${errorChain(error)}`);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleObservedAgentStatus(statusEvent) {
+    if (settings.observeAll !== true) return;
+    const agent = statusEvent?.agent;
+    const sessionId = agent?.id ?? statusEvent?.sessionId;
+    if (typeof sessionId !== 'string') return;
+    try {
+      const record = observationOf(sessionId);
+      record.known = true;
+      if (record.cwd === undefined) record.cwd = agent?.session?.header?.cwd;
+      if (record.createdAt === undefined) record.createdAt = agent?.session?.header?.createdAt;
+      if (statusEvent?.status === 'running') {
+        record.state = 'running';
+        record.updatedAt = Date.now();
+      } else if (record.pendingTools.size === 0) {
+        record.state = 'idle';
+        record.updatedAt = Date.now();
+      }
+    } catch (error) {
+      try {
+        ctx.logger.warn(`dsh-codex-bridge: observation status failed: ${errorChain(error)}`);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleObservedAgentError(errorEvent) {
+    if (settings.observeAll !== true) return;
+    const agent = errorEvent?.agent;
+    const sessionId = agent?.id;
+    if (typeof sessionId !== 'string') return;
+    try {
+      const record = observationOf(sessionId);
+      record.known = true;
+      record.error = errorChain(errorEvent?.error);
+      record.state = 'idle';
+      record.updatedAt = Date.now();
+      pushObservedEvent(record, 'session/error', { error: record.error });
+    } catch {
+      // ignore
+    }
+  }
+
+  function messageText(content) {
+    if (!Array.isArray(content)) return '';
+    return content
+      .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('');
+  }
+
+  async function hydrateTitles(records) {
+    const query = ctx.get('sessionQuery');
+    if (query === undefined || typeof query.readTitleSnapshots !== 'function') return;
+    const pending = records.filter((record) => record.title === undefined
+      && record.titleChecking !== true
+      && (record.titleAttempts ?? 0) < 2
+      && taskForSession(record.sessionId) === undefined);
+    if (pending.length === 0) return;
+    for (const record of pending) {
+      record.titleAttempts = (record.titleAttempts ?? 0) + 1;
+      record.titleChecking = true;
+    }
+    const done = () => {
+      for (const record of pending) record.titleChecking = false;
+    };
+    try {
+      const results = await query.readTitleSnapshots(pending.map((record) => record.sessionId));
+      const byId = new Map();
+      for (const result of results ?? []) {
+        if (result?.status === 'fulfilled' && typeof result.value?.session?.id === 'string') {
+          byId.set(result.value.session.id, result.value.title);
+        }
+      }
+      for (const record of pending) {
+        const snapshot = byId.get(record.sessionId);
+        const title = typeof snapshot?.title === 'string' ? snapshot.title : undefined;
+        if (title !== undefined && title.trim().length > 0) {
+          record.title = title.trim();
+          record.titleSource = 'log';
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn(`dsh-codex-bridge: title hydration failed: ${errorChain(error)}`);
+    } finally {
+      done();
+    }
+  }
+
+  async function hydrateObservedFromLog(record) {
+    if (record.hydrated === true) return record;
+    const query = ctx.get('sessionQuery');
+    if (query === undefined || typeof query.readSession !== 'function') return record;
+    record.hydrated = true;
+    try {
+      const log = await query.readSession(record.sessionId);
+      let title;
+      let lastText = '';
+      for (const event of log?.events ?? []) {
+        const data = event?.data ?? {};
+        switch (event?.type) {
+          case 'turn/start':
+            record.turns += 1;
+            break;
+          case 'tool/call':
+            record.toolCalls += 1;
+            break;
+          case 'tool/result':
+            if (data.message?.isError === true) record.failedToolCalls += 1;
+            break;
+          case 'user/message': {
+            record.userMessages += 1;
+            if (title === undefined) {
+              const text = messageText(data.content).replace(/\s+/g, ' ').trim();
+              if (text.length > 0) title = text.slice(0, 90);
+            }
+            break;
+          }
+          case 'session/title':
+            if (typeof data.title === 'string' && data.title.trim().length > 0) title = data.title.trim();
+            break;
+          case 'assistant/message': {
+            const text = messageText(data.message?.content).trim();
+            if (text.length > 0) lastText = text;
+            break;
+          }
+          case 'turn/end': {
+            const kind = data.reason?.kind;
+            if (kind === 'error') record.error = data.reason?.error?.message ?? 'turn failed';
+            break;
+          }
+          default:
+            break;
+        }
+      }
+      if (record.title === undefined && title !== undefined) {
+        record.title = title;
+        record.titleSource = 'log';
+      }
+      if (lastText.length > 0 && record.finalText.length === 0) {
+        record.finalText = capText(lastText) ?? '';
+        record.text = capText(lastText) ?? '';
+      }
+      record.state = 'idle';
+    } catch (error) {
+      ctx.logger.warn(`dsh-codex-bridge: log hydration failed for ${record.sessionId}: ${errorChain(error)}`);
+    }
+    return record;
+  }
+
+  async function hydrateObservation(sessionId) {
+    const record = observationOf(sessionId);
+    if (record.known) return record;
+    const agent = agentOfSession(sessionId);
+    if (agent !== undefined) {
+      record.known = true;
+      record.state = agent.status ?? record.state;
+      record.headerOrigin = agent.session?.header?.origin ?? record.headerOrigin;
+      record.cwd = record.cwd ?? agent.session?.header?.cwd;
+      record.createdAt = record.createdAt ?? agent.session?.header?.createdAt;
+      return record;
+    }
+    const persistence = ctx.get('sessionPersistence');
+    if (persistence !== undefined && typeof persistence.stat === 'function') {
+      try {
+        const stat = await persistence.stat(sessionId, {});
+        const header = stat?.header;
+        if (header !== undefined && header !== null) {
+          record.known = true;
+          record.cwd = header.cwd ?? record.cwd;
+          record.title = record.title ?? (typeof header.title === 'string' ? header.title : undefined);
+          record.createdAt = header.createdAt ?? record.createdAt;
+          record.headerOrigin = header.origin ?? record.headerOrigin;
+          record.updatedAt = header.updatedAt ?? record.createdAt ?? record.updatedAt;
+          record.state = 'idle';
+          await hydrateObservedFromLog(record);
+        }
+      } catch {
+        // unknown session id: leave record unhydrated
+      }
+    }
+    return record;
+  }
+
+  async function listSessions(params) {
+    const wanted = typeof params.cwd === 'string' && params.cwd.length > 0 ? normaliseCwd(params.cwd) : undefined;
+    const merged = new Map();
+    for (const record of observed.values()) merged.set(record.sessionId, record);
+    const persistence = ctx.get('sessionPersistence');
+    if (persistence !== undefined && typeof persistence.list === 'function') {
+      let entries = [];
+      try {
+        entries = await persistence.list({});
+      } catch (error) {
+        ctx.logger.warn(`dsh-codex-bridge: session list failed: ${errorChain(error)}`);
+      }
+      for (const item of entries ?? []) {
+        const header = item?.header ?? item;
+        if (header === undefined || header === null || typeof header.id !== 'string') continue;
+        if (merged.has(header.id)) continue;
+        const record = observationOf(header.id);
+        record.known = true;
+        record.cwd = header.cwd ?? record.cwd;
+        record.createdAt = header.createdAt ?? record.createdAt;
+        record.updatedAt = header.updatedAt ?? header.createdAt ?? record.updatedAt;
+        record.headerOrigin = header.origin ?? record.headerOrigin;
+        if (record.title === undefined && typeof header.title === 'string') record.title = header.title;
+        merged.set(header.id, record);
+      }
+    }
+    const list = [];
+    for (const record of merged.values()) {
+      if (record.known !== true) continue;
+      if (wanted !== undefined) {
+        const recordCwd = record.cwd ?? agentOfSession(record.sessionId)?.session?.header?.cwd;
+        if (recordCwd === undefined || normaliseCwd(recordCwd, wanted) !== wanted) continue;
+      }
+      if (params.running === true) {
+        const liveAgent = agentOfSession(record.sessionId);
+        const running = record.state === 'running' || (liveAgent !== undefined && liveAgent.status === 'running');
+        if (!running) continue;
+      }
+      list.push(record);
+    }
+    await hydrateTitles(list);
+    if (params.text === true) {
+      for (const record of list) {
+        if (agentOfSession(record.sessionId) === undefined && record.hydrated !== true) {
+          await hydrateObservedFromLog(record);
+        }
+      }
+    }
+    const views = list.map((record) => observedView(record, { text: params.text === true, tail: params.tail ?? 0 }));
+    views.sort((left, right) => (right.updated_at ?? 0) - (left.updated_at ?? 0));
+    return views.slice(0, params.limit ?? 30);
+  }
+
+  async function waitForObservedIdle(record, timeoutMs, options = {}) {
+    const deadline = Date.now() + Math.max(1000, Math.min(timeoutMs, WAIT_TIMEOUT_MS));
+    for (;;) {
+      const agent = agentOfSession(record.sessionId);
+      const busy = record.state === 'running'
+        || record.pendingTools.size > 0
+        || (agent !== undefined && agent.status === 'running');
+      if (!busy || Date.now() > deadline) break;
+      await sleep(400);
+    }
+    return observedView(record, { text: options.text !== false, tail: options.tail ?? 0 });
+  }
+
+  async function cancelObservedSession(record) {
+    const agent = agentOfSession(record.sessionId);
+    if (agent === undefined) {
+      return { ok: false, error: `no live agent for session ${record.sessionId}; only sessions active in this DSH process can be cancelled` };
+    }
+    if (agent.status !== 'running' && record.state !== 'running') {
+      return { ok: false, error: 'session is not running' };
+    }
+    try {
+      const task = taskForSession(record.sessionId);
+      if (task !== undefined) task.cancelRequested = true;
+      agent.cancel({ kind: 'user', source: 'codex', reason: 'cancelled from Codex' });
+    } catch (error) {
+      return { ok: false, error: errorChain(error) };
+    }
+    record.state = 'idle';
+    record.updatedAt = Date.now();
+    pushObservedEvent(record, 'session/cancel', {});
+    return { ok: true, session: observedView(record, { text: true, tail: 20 }) };
   }
 
   //#endregion
@@ -676,44 +1168,44 @@ export function apply(ctx, config = {}) {
     return Math.max(min, Math.min(max, Math.trunc(value)));
   }
 
-  async function listPersistedSessions(cwd, limit) {
-    const persistence = ctx.get('sessionPersistence');
-    if (persistence === undefined || typeof persistence.list !== 'function') return [];
-    let entries;
-    try {
-      entries = await persistence.list({});
-    } catch (error) {
-      ctx.logger.warn(`dsh-codex-bridge: session list failed: ${errorChain(error)}`);
-      return [];
-    }
-    const wanted = typeof cwd === 'string' && cwd.length > 0 ? normaliseCwd(cwd) : undefined;
-    const result = [];
-    for (const item of entries ?? []) {
-      const header = item?.header ?? item;
-      if (header === undefined || header === null || typeof header.id !== 'string') continue;
-      if (wanted !== undefined && normaliseCwd(header.cwd, wanted) !== wanted) continue;
-      const live = ctx.agents.get(header.id);
-      result.push({
-        session_id: header.id,
-        cwd: header.cwd ?? null,
-        title: header.title ?? null,
-        created_at: header.createdAt ?? null,
-        live: live !== undefined,
-        status: live?.status ?? 'idle',
-        task_id: taskBySession.get(header.id) ?? null,
-      });
-      if (result.length >= limit) break;
-    }
-    return result;
-  }
-
-  function statusPayload() {
+  async function statusPayload() {
     const liveAgents = ctx.agents.list().map((agent) => ({
       session_id: agent.id,
       status: agent.status,
       cwd: agent.session?.header?.cwd ?? null,
     }));
     const taskList = [...tasks.values()];
+    const runningSessions = new Map();
+    for (const record of observed.values()) {
+      if (record.state !== 'running') continue;
+      runningSessions.set(record.sessionId, {
+        session_id: record.sessionId,
+        title: record.title ?? null,
+        turns: record.turns,
+        pending_tools: record.pendingTools.size,
+      });
+    }
+    const persistence = ctx.get('sessionPersistence');
+    let tracked = observed.size;
+    if (persistence !== undefined && typeof persistence.list === 'function') {
+      try {
+        const headers = (await persistence.list({})).map((entry) => entry?.header).filter((header) => header !== undefined);
+        tracked = Math.max(tracked, headers.length);
+        for (const header of headers) {
+          const agent = agentOfSession(header.id);
+          if (agent === undefined || agent.status !== 'running' || runningSessions.has(header.id)) continue;
+          const record = observed.get(header.id);
+          runningSessions.set(header.id, {
+            session_id: header.id,
+            title: record?.title ?? null,
+            turns: record?.turns ?? 0,
+            pending_tools: record?.pendingTools.size ?? 0,
+          });
+        }
+      } catch (error) {
+        ctx.logger.warn(`dsh-codex-bridge: status session scan failed: ${errorChain(error)}`);
+      }
+    }
     return {
       ok: true,
       service: 'dsh-codex-bridge',
@@ -732,6 +1224,13 @@ export function apply(ctx, config = {}) {
         cancelled: taskList.filter((task) => task.state === 'cancelled').length,
       },
       live_agents: liveAgents,
+      sessions: {
+        observed: observed.size,
+        tracked,
+        running: runningSessions.size,
+        running_sessions: [...runningSessions.values()].slice(0, 10),
+        observe_all: settings.observeAll,
+      },
       default_model: activeModel({ model: null }),
     };
   }
@@ -834,7 +1333,7 @@ export function apply(ctx, config = {}) {
     }
 
     if (pathname === '/v1/status' && req.method === 'GET') {
-      sendJson(res, 200, statusPayload());
+      sendJson(res, 200, await statusPayload());
       return;
     }
 
@@ -857,8 +1356,26 @@ export function apply(ctx, config = {}) {
 
     const taskMatch = /^\/v1\/tasks\/([^/]+)$/.exec(pathname);
     if (taskMatch !== null) {
-      const task = findTask(decodeURIComponent(taskMatch[1]));
+      const rawId = decodeURIComponent(taskMatch[1]);
+      let task = findTask(rawId);
       if (task === undefined) {
+        const sessionId = taskBySession.get(rawId);
+        task = sessionId === undefined ? undefined : tasks.get(sessionId);
+      }
+      if (task === undefined) {
+        const record = await hydrateObservation(rawId);
+        if (record.known && req.method === 'GET') {
+          const params = queryParams(url);
+          sendJson(res, 200, {
+            ok: true,
+            task: null,
+            session: observedView(record, {
+              text: params.text !== '0',
+              tail: integerParam(params, 'tail', 30, 0, 200),
+            }),
+          });
+          return;
+        }
         sendJson(res, 404, { ok: false, error: 'unknown task id (the bridge restarted or the task was evicted)' });
         return;
       }
@@ -900,9 +1417,46 @@ export function apply(ctx, config = {}) {
 
     if (pathname === '/v1/sessions' && req.method === 'GET') {
       const params = queryParams(url);
-      const limit = integerParam(params, 'limit', 30, 1, 200);
-      const sessions = await listPersistedSessions(params.cwd, limit);
+      const sessions = await listSessions({
+        cwd: params.cwd,
+        running: params.running === '1' || params.running === 'true',
+        limit: integerParam(params, 'limit', 30, 1, 200),
+        text: params.text === '1' || params.text === 'true',
+        tail: integerParam(params, 'tail', 0, 0, 200),
+      });
       sendJson(res, 200, { ok: true, sessions });
+      return;
+    }
+
+    const sessionMatch = /^\/v1\/sessions\/([^/]+)$/.exec(pathname);
+    if (sessionMatch !== null && req.method === 'GET') {
+      const sessionId = decodeURIComponent(sessionMatch[1]);
+      const params = queryParams(url);
+      const record = await hydrateObservation(sessionId);
+      if (!record.known) {
+        sendJson(res, 404, { ok: false, error: `unknown session id ${sessionId}` });
+        return;
+      }
+      const includeText = params.text !== '0';
+      const tail = integerParam(params, 'tail', 30, 0, 200);
+      if (includeText && agentOfSession(sessionId) === undefined && record.hydrated !== true) {
+        await hydrateObservedFromLog(record);
+      }
+      if (params.wait === '1' || params.wait === 'true') {
+        const timeoutMs = integerParam(params, 'timeout_seconds', 300, 1, 900) * 1000;
+        sendJson(res, 200, { ok: true, session: await waitForObservedIdle(record, timeoutMs, { text: includeText, tail }) });
+        return;
+      }
+      sendJson(res, 200, { ok: true, session: observedView(record, { text: includeText, tail }) });
+      return;
+    }
+
+    const sessionCancelMatch = /^\/v1\/sessions\/([^/]+)\/cancel$/.exec(pathname);
+    if (sessionCancelMatch !== null && req.method === 'POST') {
+      const sessionId = decodeURIComponent(sessionCancelMatch[1]);
+      const record = await hydrateObservation(sessionId);
+      const result = await cancelObservedSession(record);
+      sendJson(res, result.ok ? 200 : 409, result);
       return;
     }
 
@@ -987,8 +1541,11 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     const disposers = [
       ctx.on('session/event', handleSessionEvent),
+      ctx.on('session/event', handleObservedEvent),
       ctx.on('agent/status', handleAgentStatus),
+      ctx.on('agent/status', handleObservedAgentStatus),
       ctx.on('agent/error', handleAgentError),
+      ctx.on('agent/error', handleObservedAgentError),
       ctx.on('approval/request', handleApprovalRequest),
     ];
     startServer();
@@ -1015,6 +1572,7 @@ export function apply(ctx, config = {}) {
       }
       tasks.clear();
       taskBySession.clear();
+      observed.clear();
     };
   }, 'dsh-codex-bridge.server');
 }

@@ -1,6 +1,6 @@
 {
   "name": "codex-dsh-bridge",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Let Codex delegate tasks to DeepSeek Harness (DSH): start, follow up on, poll, and cancel real DSH sessions from Codex through MCP.",
   "author": {
     "name": "DeepSeek Harness community"
