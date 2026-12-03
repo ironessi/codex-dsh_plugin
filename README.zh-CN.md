@@ -134,6 +134,9 @@ DSH 的作业注册表以及 `job/registered` / `job/settled` 会话事件，所
 对于**不是**受管作业的后台进程，用 `dsh_watch`：指向日志/进度文件并给出 `progress_regex`
 （例如 `(\d+/\d+)`），再给出进程命令行；桥会报告 `running`、`recent_activity`、
 `stalled` 或 `unknown`，而不是让你对着会话状态猜。
+需要注意的边界：作业账本覆盖的是 DSH 自己启动的工作——每次 shell 工具调用都是一个作业，所以
+很短的前台命令也会出现。DSH 之外启动的进程、或启动器已经退出的脚本不在账本里，请给它加一个
+`dsh_watch`（盯日志 + 进程）。
 
 ## HTTP API（DSH Host 插件）
 

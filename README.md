@@ -153,6 +153,9 @@ For detached work that is **not** a managed job, use `dsh_watch`: point it at th
 progress file with a `progress_regex` (for example `(\d+/\d+)`) and at the process command
 line; the bridge then reports `running`, `recent_activity`, `stalled` or `unknown` instead of
 leaving you to guess from the session.
+Limits worth knowing: the job ledger covers work DSH itself launched — every shell tool call is a
+job, so short foreground commands show up too. A process started outside DSH, or a script whose
+launcher exited, is not in the ledger; give that one a `dsh_watch` on its log and process.
 
 ## HTTP API (DSH Host plugin)
 
