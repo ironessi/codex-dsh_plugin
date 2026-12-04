@@ -1,6 +1,6 @@
 {
     "name":  "dsh-codex-bridge",
-    "version":  "1.3.0",
+    "version":  "1.3.1",
     "description":  "Loopback control surface that lets Codex dispatch tasks to real DeepSeek Harness sessions.",
     "type":  "module",
     "main":  "./index.js",

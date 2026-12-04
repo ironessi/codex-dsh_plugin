@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-04
+
+### Fixed
+
+- **`dsh_watch` no longer invents a start time for manual watches.** A manual watch
+  defaulted to `since = now - 60 s` (plus a 120 s grace), so a process started more than
+  ~3 minutes earlier never matched and the watch said "no matching process". Manual
+  watches are now unbounded; only the watches auto-created from a `Start-Process` /
+  `nohup` launch keep the launch-time bound. `/v1/watches/:id` exposes `process_since`
+  so the difference is visible.
+- **"Files still updating" no longer means "still running".** `watchStatus` reports three
+  independent facts — `process_state` (`matched` / `not_found` / `unavailable` /
+  `not_configured`), per-file `progress` and `changed_since_last_check`, and a top-level
+  `verdict` (`alive` / `active_but_unconfirmed` / `unconfirmed`). `stalled` and
+  "likely stopped" wording is gone; a quiet file is `quiet` with an explicit "this alone
+  does not prove it stopped". A failed process query (`unavailable`) is now called out
+  instead of silently matching nothing.
+- **Progress is no longer UTF-8-only.** Log tails are decoded from their BOM and a
+  NUL-byte sniff (UTF-16LE / UTF-16BE / UTF-8, with GBK and latin1 fallbacks), so logs
+  written by Windows PowerShell (`Out-File` defaults to UTF-16LE) and appended by cmd or
+  Python still match `progress_regex`. A UTF-16 file with a plain-ASCII tail appended by a
+  second writer (common with `Out-File` + `Add-Content`) decodes both halves correctly.
+- **PID tracking verifies identity.** A pid match requires the process creation time to be
+  compatible with the recorded launch (±120 s), so a recycled pid cannot fake liveness.
+
+### Added
+
+- Checkpoint-based progress: `progress` accepts `{kind: "lines", skip: 1}` (JSONL
+  checkpoint — `rows` = lines − skip), `{kind: "json_rows", key?}` (JSON array/object) and
+  `{kind: "regex", regex}`; `progress_regex` / plain strings still work.
+- `scripts/e2e-watch-truth.mjs` — acceptance probe against real OS processes: a watch
+  attached 65 s after launch still matches; an alive process with a silent checkpoint stays
+  `alive`; a killed process degrades to `unconfirmed`; a bogus pid and a missing file stay
+  unconfirmed; a UTF-16LE log with an ASCII tail yields `37/90`; a JSONL checkpoint counts
+  rows with `skip=1` and a deleted checkpoint is reported as missing, not as complete.
+- `tests/watch-semantics.test.mjs` — guards the formatter: only a confirmed process may
+  claim `alive`; "unavailable", "file moved" and "quiet" must never read as "stopped".
+
 ## [1.3.0] - 2026-12-03
 
 ### Added

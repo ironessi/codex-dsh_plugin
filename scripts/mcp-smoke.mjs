@@ -6,6 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 const serverPath = path.resolve(process.argv[2] ?? 'codex-plugin/server/index.mjs');
+const EXPECTED_VERSION = '1.3.1';
 const child = spawn(process.execPath, [serverPath], {
   stdio: ['pipe', 'pipe', 'pipe'],
   env: { ...process.env, DSH_CODEX_BRIDGE_DEBUG: '1' },
@@ -58,7 +59,7 @@ const check = (name, ok, detail) => {
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0.0.0' } } });
   const init = await waitFor(1);
   console.log('initialize:', init.result.serverInfo.name, init.result.serverInfo.version, 'tools=', init.result.capabilities.tools !== undefined);
-  check('server advertises version 1.3.0', init.result.serverInfo.version === '1.3.0', init.result.serverInfo.version);
+  check(`server advertises version ${EXPECTED_VERSION}`, init.result.serverInfo.version === EXPECTED_VERSION, init.result.serverInfo.version);
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
@@ -119,7 +120,7 @@ const check = (name, ok, detail) => {
   check('dsh_health ok', !health.isError && health.text.includes('ok'));
 
   const jobs = await call('dsh_jobs', { limit: 5 });
-  check('dsh_jobs ok', !jobs.isError && /managed DSH jobs/i.test(jobs.text), jobs.text.split('\n')[0]);
+  check('dsh_jobs ok', !jobs.isError && /^- |no managed jobs|managed DSH jobs/i.test(jobs.text), jobs.text.split('\n')[0]);
 
   const failed = checks.filter((item) => !item.ok);
   console.log(`\n${checks.length - failed.length}/${checks.length} MCP smoke checks passed`);

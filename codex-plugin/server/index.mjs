@@ -17,9 +17,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 const SERVER_NAME = 'dsh-codex-bridge';
-const SERVER_VERSION = '1.3.0';
+const SERVER_VERSION = '1.3.1';
 const PROTOCOL_VERSION = '2025-06-18';
 const DEBUG = process.env.DSH_CODEX_BRIDGE_DEBUG === '1';
 
@@ -263,35 +264,47 @@ function formatSession(session, { maxChars = 12_000 } = {}) {
 function formatWatch(watch) {
   const lines = [];
   const state = String(watch.state ?? 'unknown');
+  const verdict = String(watch.verdict ?? 'unconfirmed');
+  const verdictText = verdict === 'alive'
+    ? 'alive — a matching process is running right now'
+    : verdict === 'active_but_unconfirmed'
+      ? 'active_but_unconfirmed — files moved, but that does not prove the work is still progressing'
+      : 'unconfirmed — no evidence either way; do NOT read this as stopped';
   lines.push(`DSH background watch ${watch.id} — ${state} — ${watch.name ?? ''}`);
   if (watch.summary) lines.push(watch.summary);
   if (watch.session_id) lines.push(`session: ${watch.session_id}`);
-  lines.push(`stale window: ${watch.stale_seconds ?? 120}s · last checked: ${watch.last_checked_at ? formatAgo(Date.parse(watch.last_checked_at)) : 'never'}`);
+  lines.push(`verdict: ${verdictText}`);
+  lines.push(`process: ${watch.process_state ?? 'unknown'} · stale window ${watch.stale_seconds ?? 120}s · last checked ${watch.last_checked_at ? formatAgo(Date.parse(watch.last_checked_at)) : 'never'}`);
   for (const file of Array.isArray(watch.files) ? watch.files : []) {
     const bits = [file.exists === true ? `${file.size ?? 0} bytes` : 'missing'];
     if (file.updated_at) bits.push(`updated ${formatAgo(Date.parse(file.updated_at))}`);
-    if (file.progress) bits.push(`progress ${file.progress}${file.changed_since_last_check ? ' (changed since last check)' : ''}`);
+    if (Number.isFinite(file.rows)) bits.push(`progress ${file.rows} rows${Number.isFinite(file.progress_total) ? ` (${file.progress_total} lines total)` : ''}${file.changed_since_last_check ? ' (advanced since last check)' : ''}`);
+    else if (file.progress) bits.push(`progress ${file.progress}${file.changed_since_last_check ? ' (changed since last check)' : ''}`);
+    else if (file.progress_error) bits.push(`no progress reading: ${String(file.progress_error).slice(0, 200)}`);
+    if (file.encoding) bits.push(`encoding ${file.encoding}`);
     if (file.error) bits.push(`error ${String(file.error).slice(0, 200)}`);
     lines.push(`- file ${file.path} — ${bits.join(' · ')}`);
   }
   for (const proc of Array.isArray(watch.process) ? watch.process : []) {
-    lines.push(`- process ${proc.name || 'unknown'}(${proc.pid}) ${proc.commandline ?? ''}`);
+    lines.push(`- process ${proc.name || 'unknown'}(${proc.pid})${proc.created_at ? ` created ${formatAgo(Date.parse(proc.created_at))}` : ''} ${proc.commandline ?? ''}`);
   }
-  if (watch.process_scan_error) lines.push(`note: process scan limited — ${String(watch.process_scan_error).slice(0, 200)}`);
-  if (state === 'running') lines.push('hint: the launched process is alive right now; poll again with dsh_watch {action: "status", watch_id: "..."}.');
-  if (state === 'recent_activity') lines.push('hint: no process matched, but the watched files are still being written — the job is probably alive under another command line.');
-  if (state === 'stalled') lines.push('hint: files went quiet past the stale window and no matching process is alive — the background job likely stopped.');
-  if (state === 'unknown') lines.push('hint: nothing lives at the watched paths yet and no process matched; re-check after the job starts writing.');
+  if (watch.process_scan_error) lines.push(`note: process query unavailable — ${String(watch.process_scan_error).slice(0, 200)} (absence of a process match means nothing here)`);
+  if (watch.process_since) lines.push(`match window: only processes created after ${watch.process_since} are considered (from the launch that created this watch)`);
+  if (state === 'running') lines.push('hint: process confirmed alive; poll dsh_watch {action: "status", watch_id: "..."} again for progress.');
+  if (state === 'progress_advanced') lines.push('hint: progress advanced between checks — the work moved forward, but liveness is not proven by file movement alone.');
+  if (state === 'file_touched') lines.push('hint: the file was written recently; that is activity, not proof the job is still progressing.');
+  if (state === 'quiet') lines.push('hint: quiet — no file update within the stale window and no matching process. This can be a silent step or a finished run; check result files/checkpoints before concluding.');
+  if (state === 'unknown') lines.push('hint: nothing at the watched paths yet and no process matched; re-check when the job starts writing.');
   return lines.join('\n');
 }
 
 function formatWatchList(watches) {
   if (!Array.isArray(watches) || watches.length === 0) {
-    return 'No background watches. When DSH starts a detached script (Start-Process / nohup), add one: dsh_watch {action: "add", files: ["D:\\\\exp\\\\run.log"], progress_regex: "(\\\\d+)/(\\\\d+)"} or process: {cmdline: "train.py"}.';
+    return 'No background watches. For an experiment already running, add one on its checkpoint: dsh_watch {action: "add", files: [{path: "D:\\\\exp\\\\contriever_partial.jsonl", progress: {kind: "lines", skip: 1}}], process: {cmdline: "python", pid: 1234}} — no start-time restriction applies to manual watches.';
   }
   return watches.map((watch) => {
     const summary = watch.summary ? ` — ${watch.summary}` : '';
-    return `- ${watch.id} [${watch.state}] ${watch.name ?? ''}${summary} · checked ${formatAgo(watch.last_checked_at ? Date.parse(watch.last_checked_at) : undefined)}`;
+    return `- ${watch.id} [${watch.state}/${watch.verdict ?? 'unconfirmed'}] ${watch.name ?? ''}${summary} · checked ${formatAgo(watch.last_checked_at ? Date.parse(watch.last_checked_at) : undefined)}`;
   }).join('\n');
 }
 
@@ -503,7 +516,7 @@ const TOOLS = [
   {
     name: 'dsh_watch',
     description:
-      'Track detached background work that DSH launched (Start-Process, Start-Job, nohup, ...): the session goes idle when the tool call returns, but the script keeps running. A watch checks whether the launched process is still alive and whether its log/checkpoint files keep updating, and can extract a progress value (e.g. "14/100") from the newest lines. action=add|list|status|remove.',
+      'Track background work that DSH launched outside its job registry (Start-Process / Start-Job / nohup): the session goes idle when the tool call returns, but the script keeps running. A watch reports three separate facts — whether a matching process is confirmed alive (pid + creation time, cmdline, or both), whether the watched files update, and a progress value read from a log or checkpoint — as `verdict: alive | active_but_unconfirmed | unconfirmed`. Manual watches have no start-time restriction, so they can attach to work that started hours ago. progress is {kind:"lines", skip?:1} for a JSONL checkpoint (rows = total lines − skip), {kind:"json_rows", key?} for a JSON array/object, or {kind:"regex", regex} for a log line such as "14/100". action=add|list|status|remove.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -512,18 +525,33 @@ const TOOLS = [
         name: { type: 'string', description: 'Human label for the watch, e.g. "group 4 training".' },
         session_id: { type: 'string', description: 'DSH session that launched the job (optional context).' },
         cwd: { type: 'string', description: 'Base directory for relative file paths.' },
-        files: { type: 'array', description: 'Files to watch: paths, or {path, progress_regex} objects.', items: { type: 'string' } },
-        progress_regex: { type: 'string', description: 'Regex applied to the tail of each watched file; the last match is reported as progress, e.g. "(\\\\d+/\\\\d+)" or "step (\\\\d+)".' },
+        files: {
+          type: 'array',
+          description: 'Files to watch: paths, or {path, progress?: {kind, skip?, key?, regex?}} objects (progress_regex inside an object still works).',
+          items: { type: 'string' },
+        },
+        progress: {
+          type: 'object',
+          description: 'Progress reader shared by all watched files: {kind:"lines", skip:1} | {kind:"json_rows", key?} | {kind:"regex", regex:"(\\\\d+/\\\\d+)"}.',
+          properties: {
+            kind: { type: 'string', enum: ['lines', 'json_rows', 'regex'] },
+            skip: { type: 'integer', minimum: 0 },
+            key: { type: 'string' },
+            regex: { type: 'string' },
+          },
+        },
+        progress_regex: { type: 'string', description: 'Shorthand for progress: {kind:"regex", regex}. Applied to the tail of each watched file.' },
         process: {
           type: 'object',
-          description: 'Process matcher: pid, or command-line substrings (cmdline / cmdlines[]).',
+          description: 'Process matcher: pid (optionally with pid_created_at to reject pid reuse), or command-line substrings (cmdline / cmdlines[]).',
           properties: {
             pid: { type: 'integer' },
+            pid_created_at: { type: 'integer', description: 'Process creation time in ms (from Start-Process -PassThru `.StartTime`), used to verify pid identity.' },
             cmdline: { type: 'string' },
             cmdlines: { type: 'array', items: { type: 'string' } },
           },
         },
-        stale_seconds: { type: 'integer', minimum: 10, maximum: 86400, description: 'How long without a file update counts as stalled (default 120).' },
+        stale_seconds: { type: 'integer', minimum: 10, maximum: 86400, description: 'Quiet window: no file update for this long makes the state "quiet" (default 120). Quiet is not proof of stopping.' },
       },
     },
   },
@@ -734,15 +762,21 @@ async function callTool(name, args) {
     case 'dsh_watch': {
       const action = typeof args?.action === 'string' ? args.action : 'list';
       if (action === 'add') {
+        const sharedProgress = args?.progress !== null && typeof args?.progress === 'object'
+          ? args.progress
+          : typeof args?.progress_regex === 'string'
+            ? { kind: 'regex', regex: args.progress_regex }
+            : undefined;
         const fileSpecs = Array.isArray(args?.files)
           ? args.files
             .map((item) => {
               if (typeof item === 'string') {
-                return typeof args?.progress_regex === 'string'
-                  ? { path: item, progress_regex: args.progress_regex }
-                  : { path: item };
+                return sharedProgress === undefined ? { path: item } : { path: item, progress: sharedProgress };
               }
-              if (item !== null && typeof item === 'object' && typeof item.path === 'string') return item;
+              if (item !== null && typeof item === 'object' && typeof item.path === 'string') {
+                if (item.progress !== undefined || sharedProgress === undefined) return item;
+                return { ...item, progress: sharedProgress };
+              }
               return undefined;
             })
             .filter(Boolean)
@@ -870,7 +904,7 @@ const INSTRUCTIONS = [
   'Two ways to work: (a) tasks you launch — dsh_run_task for short work, dsh_send_task + dsh_task to poll, dsh_continue_task to keep a session\'s context, dsh_cancel_task to stop; (b) everything else in DSH — dsh_sessions lists ALL sessions including ones the user started in the desktop app, dsh_session reads one (wait: true blocks for the result), dsh_session_events shows live progress, dsh_cancel_session stops a live turn, and dsh_send_task with a session_id continues an existing session.',
   'Check dsh_status first when the user asks "what is DSH doing": it reports every observed session, what is running right now, background watches, and the live managed jobs, not only bridge tasks.',
   'DSH managed jobs (terminal background runs, workflows) are the authoritative answer for "is my background work still running": a session going idle does not stop them. Use dsh_jobs to list them (id, label, live status, producer progress line like "14/100"), dsh_job for one job\'s progress plus the retained output tail, dsh_job_cancel to stop one.',
-  'A session going idle does NOT mean background work stopped: if the DSH agent launched a detached script that DSH did not register as a job (Start-Process / nohup), use dsh_watch to track its process and log/checkpoint files — add a watch with the log path and a progress_regex (e.g. "(\\\\d+/\\\\d+)"), then poll dsh_watch {action: "status"}.',
+  'A session going idle does NOT mean background work stopped: if the DSH agent launched a detached script that DSH did not register as a job (Start-Process / nohup), use dsh_watch. It can attach to work that started hours ago (manual watches have no start-time limit) and reports process_state (matched / not_found / unavailable / not_configured), per-file progress, and a verdict: alive only when a process is confirmed, active_but_unconfirmed when files moved, unconfirmed otherwise. Prefer a checkpoint over a log for progress: {kind: "lines", skip: 1} on a JSONL partial file, {kind: "json_rows"} for JSON, {kind: "regex", regex: "(\\\\d+/\\\\d+)"} for a log line. Never treat quiet files or a missing process as proof that it stopped.',
   'Always pass an absolute cwd for repository work so the DSH agent operates in the intended project. Unattended runs may block on DSH approval prompts: pass auto_approve: true when the user has authorized that, otherwise surface "waiting_for_approval" to the user.',
 ].join(' ');
 
@@ -959,6 +993,9 @@ function main() {
   process.stderr.write(`[${SERVER_NAME}] MCP stdio server ready (v${SERVER_VERSION}); ${DEBUG ? 'debug logging on' : 'debug logging off'}\n`);
 }
 
-main();
+const invokedDirectly = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) main();
+
+export { formatSession, formatWatch, formatWatchList };
 
 //#endregion

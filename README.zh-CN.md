@@ -112,7 +112,7 @@ codex mcp list
 | `dsh_jobs` | 列出 DSH **受管作业**（在跑的 `running`/`stopping`，以及已结束的），可按会话过滤 |
 | `dsh_job` | 单个作业：状态、进度、细节、输出尾巴 |
 | `dsh_job_cancel` | 停掉一个受管作业 |
-| `dsh_watch` | 为文件（可带 `progress_regex`）和/或进程加**后台观察**，用于 DSH 没包装成受管作业的活 |
+| `dsh_watch` | 为文件（可带 `progress`：行数/JSON 长度/正则）和/或进程加**后台观察**，用于 DSH 没包装成受管作业的活 |
 | `dsh_status` / `dsh_health` | 连通性检查、默认模型、任务计数、当前在跑的会话 |
 
 任务结果包含：状态（`starting`/`running`/`completed`/`error`/`cancelled`/`interrupted`）、
@@ -131,12 +131,25 @@ DSH 的作业注册表以及 `job/registered` / `job/settled` 会话事件，所
 - `dsh_job {job_id: "pwsh-…"}` —— 状态、进度、细节，以及作业输出的最后一段
 - `dsh_job_cancel {job_id: "pwsh-…"}` —— 直接从 Codex 停掉它
 
-对于**不是**受管作业的后台进程，用 `dsh_watch`：指向日志/进度文件并给出 `progress_regex`
-（例如 `(\d+/\d+)`），再给出进程命令行；桥会报告 `running`、`recent_activity`、
-`stalled` 或 `unknown`，而不是让你对着会话状态猜。
-需要注意的边界：作业账本覆盖的是 DSH 自己启动的工作——每次 shell 工具调用都是一个作业，所以
-很短的前台命令也会出现。DSH 之外启动的进程、或启动器已经退出的脚本不在账本里，请给它加一个
-`dsh_watch`（盯日志 + 进程）。
+对于**不是**受管作业的后台进程，用 `dsh_watch`。它把"到底还活不活"拆成三件独立的事实，
+从不合并成一个猜测：
+
+- **进程**：`matched`（pid 或命令行命中；pid 还要创建时间对得上，避免 PID 复用被当成活着）、
+  `not_found`、`unavailable`（查询本身失败——这时"没命中"不说明任何事）、`not_configured`；
+- **文件**：大小、`updated_at`，以及 `progress`——JSONL checkpoint 用
+  `{kind: "lines", skip: 1}`（`rows` = 行数 − skip），JSON 数组/对象用
+  `{kind: "json_rows", key?}`，日志行用 `{kind: "regex", regex: "(\\d+/\\d+)"}`。混合编码的
+  日志（Windows PowerShell 默认 UTF-16LE、cmd/GBK、Python UTF-8 追加到同一文件）按 BOM 和
+  NUL 字节比例解码，不再一律当 UTF-8；
+- **结论**：只有确认到进程才是 `alive`；只有文件在动是 `active_but_unconfirmed`；其余一律
+  `unconfirmed`。文件安静或进程查不到会报成 `quiet`/`unknown`，并明确写出"仅凭这一点不能
+  说明它停了"，不会说"已停止"。
+
+手工加的观察**没有启动时间限制**，可以挂到已经跑了几小时的实验上；只有从
+`Start-Process`/`nohup` 自动识别出来的观察才受那次启动时间的约束。边界仍需知道：作业账本
+覆盖的是 DSH 自己启动的工作——每次 shell 工具调用都是一个作业，所以很短的前台命令也会出现。
+DSH 之外启动的进程、或启动器已经退出的脚本不在账本里，请给它加一个 `dsh_watch`（盯 checkpoint
++ 进程）。
 
 ## HTTP API（DSH Host 插件）
 
@@ -231,6 +244,7 @@ uninstall.ps1            卸载
 
 | 版本 | 日期 | 要点 |
 | --- | --- | --- |
+| [v1.3.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.1) | 2026-12-04 | 观察结论更诚实：手工观察无启动时间限制、checkpoint 进度（`lines`/`json_rows`/`regex`）、日志按编码解码、`alive`/`active_but_unconfirmed`/`unconfirmed` 三态——文件安静不再被读成"已停止" |
 | [v1.3.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.0) | 2026-12-03 | DSH **受管作业**：`dsh_jobs` / `dsh_job` / `dsh_job_cancel`，带实时状态、进度和输出尾巴——会话空闲不再被当成"停了" |
 
 | [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | 看见**全部** DSH 会话：`dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`，带实时状态、标题、轮数/工具数 |

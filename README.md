@@ -84,7 +84,7 @@ codex mcp list
 ```
 
 Ask Codex: *"check the DSH bridge with dsh_status"* — you should see
-`DSH bridge dsh-codex-bridge v1.3.0 — ok on port 45871`.
+`DSH bridge dsh-codex-bridge v1.3.1 — ok on port 45871`.
 
 Uninstall Codex side: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1`
 
@@ -127,7 +127,7 @@ visible with its live status, progress line and output tail.
 | `dsh_jobs` | List DSH **managed jobs** (live `running` / `stopping`, plus finished ones), optionally per session |
 | `dsh_job` | One managed job: status, progress, detail and output tail |
 | `dsh_job_cancel` | Stop a managed job |
-| `dsh_watch` | Add / list / remove a **background watch** over a file (with `progress_regex`) and/or a process, for work DSH did not wrap in a managed job |
+| `dsh_watch` | Add / list / remove a **background watch** over a file (with `progress` = rows / JSON length / regex) and/or a process, for work DSH did not wrap in a managed job |
 | `dsh_status` / `dsh_health` | Connectivity check, default model, task counts, currently running sessions |
 
 Task results contain: state (`starting` / `running` / `completed` / `error` / `cancelled`
@@ -149,13 +149,28 @@ ledger instead of from the session state:
 - `dsh_job {job_id: "pwsh-…"}` — status, progress, detail, and the tail of job output
 - `dsh_job_cancel {job_id: "pwsh-…"}` — stop it from Codex
 
-For detached work that is **not** a managed job, use `dsh_watch`: point it at the log or
-progress file with a `progress_regex` (for example `(\d+/\d+)`) and at the process command
-line; the bridge then reports `running`, `recent_activity`, `stalled` or `unknown` instead of
-leaving you to guess from the session.
-Limits worth knowing: the job ledger covers work DSH itself launched — every shell tool call is a
-job, so short foreground commands show up too. A process started outside DSH, or a script whose
-launcher exited, is not in the ledger; give that one a `dsh_watch` on its log and process.
+For detached work that is **not** a managed job, use `dsh_watch`. It reports three separate
+facts and never merges them into a guess:
+
+- **process** — `matched` (a pid or command line is alive; a pid is only accepted when its
+  creation time matches, so a recycled pid cannot fake liveness), `not_found`, `unavailable`
+  (the query itself failed — absence then means nothing) or `not_configured`;
+- **file** — size, `updated_at`, and `progress`, computed as `{kind: "lines", skip: 1}` for a
+  JSONL checkpoint (`rows` = lines − skip), `{kind: "json_rows", key?}` for a JSON array/object,
+  or `{kind: "regex", regex: "(\d+/\d+)"}` for a log line. Mixed-encoding logs (Windows
+  PowerShell UTF-16LE, cmd/GBK, Python UTF-8 appended into one file) are decoded from their BOM
+  and a NUL-byte sniff instead of assuming UTF-8;
+- **verdict** — `alive` only when a matching process is confirmed; `active_but_unconfirmed` when
+  files moved but liveness is unproven; `unconfirmed` otherwise. A *quiet* file or a missing
+  process is reported as `quiet`/`unknown` with an explicit "this alone does not prove it
+  stopped", never as "stopped".
+
+Manual watches have **no start-time restriction**, so you can attach one to an experiment that
+has been running for hours; only the watches auto-created from a `Start-Process`/`nohup`
+launch are bounded by that launch. Limit worth knowing: the job ledger covers work DSH itself
+launched — every shell tool call is a job, so short foreground commands show up too. A process
+started outside DSH, or a script whose launcher exited, is not in the ledger; give that one a
+`dsh_watch` on its log/checkpoint and process.
 
 ## HTTP API (DSH Host plugin)
 
@@ -254,6 +269,7 @@ uninstall.ps1            remove them again
 
 | Version | Date | Highlights |
 | --- | --- | --- |
+| [v1.3.1](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.1) | 2026-12-04 | Truthful watches: manual watches have no start-time limit, checkpoint progress (`lines` / `json_rows` / `regex`), encoding-robust log decoding, `alive` / `active_but_unconfirmed` / `unconfirmed` verdicts — quiet files no longer read as "stopped" |
 | [v1.3.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.3.0) | 2026-12-03 | DSH **managed jobs**: `dsh_jobs` / `dsh_job` / `dsh_job_cancel` with live status, progress and output tail — a session going idle no longer looks like stopped work |
 
 | [v1.1.0](https://github.com/ironessi/codex-dsh_plugin/releases/tag/v1.1.0) | 2026-12-03 | See **every** DSH session: `dsh_sessions` / `dsh_session` / `dsh_session_events` / `dsh_cancel_session`, live state + titles + counters for GUI-started work |

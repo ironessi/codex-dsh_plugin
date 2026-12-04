@@ -23,7 +23,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 export const name = 'dsh-codex-bridge';
 export const inject = ['agents'];
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_PORT_ATTEMPTS = 20;
 const TERMINAL_STATES = new Set(['completed', 'error', 'cancelled', 'interrupted']);
@@ -979,7 +979,14 @@ export function apply(ctx, config = {}) {
     if (matcher === undefined || snapshot === undefined) return [];
     if (Number.isFinite(matcher.pid) && matcher.pid > 0) {
       const byPid = snapshot.procs.filter((item) => item.pid === matcher.pid);
-      if (byPid.length > 0) return byPid;
+      if (byPid.length > 0) {
+        // A recycled PID is not our process: require the creation time to be
+        // compatible with when the watch was created (or the recorded start).
+        const expected = Number.isFinite(matcher.pidCreatedAt) ? matcher.pidCreatedAt : matcher.since;
+        if (!Number.isFinite(expected)) return byPid;
+        const compatible = byPid.filter((item) => !Number.isFinite(item.createdAt) || Math.abs(item.createdAt - expected) <= 120000);
+        if (compatible.length > 0) return compatible;
+      }
     }
     const needles = [matcher.cmdline, ...(Array.isArray(matcher.cmdlines) ? matcher.cmdlines : [])]
       .filter((item) => typeof item === 'string' && item.trim().length >= 6)
@@ -996,6 +1003,168 @@ export function apply(ctx, config = {}) {
     });
   }
 
+  /**
+   * Decode a tail of bytes without trusting the writer's encoding: logs get
+   * appended by PowerShell (UTF-16LE by default), cmd redirection (ANSI/GBK)
+   * and Python (UTF-8) into the same file.
+   */
+  /**
+   * A Windows log can be written by two producers with different encodings:
+   * `Out-File` writes UTF-16LE, a later `Add-Content` may append plain ASCII.
+   * The pure-ASCII suffix is detected so both halves decode correctly.
+   */
+  function asciiTailLength(buffer) {
+    let length = 0;
+    for (let index = buffer.length - 1; index >= 0; index -= 1) {
+      const byte = buffer[index];
+      if (byte === 0 || byte >= 0x80) break;
+      length += 1;
+    }
+    return length;
+  }
+
+  function decodeUtf16WithAsciiTail(buffer, bigEndian) {
+    const suffix = asciiTailLength(buffer);
+    if (suffix > 0 && (buffer.length - suffix) % 2 === 0) {
+      let prefix = Buffer.from(buffer.subarray(0, buffer.length - suffix));
+      if (bigEndian) prefix.swap16();
+      return prefix.toString('utf16le') + buffer.subarray(buffer.length - suffix).toString('latin1');
+    }
+    let swapped = bigEndian ? Buffer.from(buffer) : buffer;
+    if (bigEndian) swapped.swap16();
+    return swapped.toString('utf16le');
+  }
+
+  function decodeLogTail(buffer) {
+    if (buffer.length === 0) return { text: '', encoding: 'utf-8' };
+    if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+      const body = buffer.subarray(2);
+      const suffix = asciiTailLength(body);
+      if (suffix > 0 && (body.length - suffix) % 2 === 0) {
+        return { text: decodeUtf16WithAsciiTail(body, false), encoding: 'utf-16le' };
+      }
+      return { text: body.toString('utf16le'), encoding: 'utf-16le' };
+    }
+    if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+      const body = buffer.subarray(2);
+      const suffix = asciiTailLength(body);
+      if (suffix > 0 && (body.length - suffix) % 2 === 0) {
+        return { text: decodeUtf16WithAsciiTail(body, true), encoding: 'utf-16be' };
+      }
+      const swapped = Buffer.from(body);
+      swapped.swap16();
+      return { text: swapped.toString('utf16le'), encoding: 'utf-16be' };
+    }
+    if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+      return { text: buffer.subarray(3).toString('utf8'), encoding: 'utf-8' };
+    }
+    const sample = Math.min(buffer.length, 8192);
+    let evenNul = 0;
+    let oddNul = 0;
+    for (let index = 0; index < sample; index += 1) {
+      if (buffer[index] !== 0) continue;
+      if (index % 2 === 0) evenNul += 1;
+      else oddNul += 1;
+    }
+    if (oddNul > sample * 0.15 && evenNul < sample * 0.02) {
+      return { text: decodeUtf16WithAsciiTail(buffer, false), encoding: 'utf-16le' };
+    }
+    if (evenNul > sample * 0.15 && oddNul < sample * 0.02) {
+      return { text: decodeUtf16WithAsciiTail(buffer, true), encoding: 'utf-16be' };
+    }
+    try {
+      return { text: new TextDecoder('utf-8', { fatal: true }).decode(buffer), encoding: 'utf-8' };
+    } catch {
+      try {
+        return { text: new TextDecoder('gbk').decode(buffer), encoding: 'gbk' };
+      } catch {
+        return { text: buffer.toString('latin1'), encoding: 'latin1' };
+      }
+    }
+  }
+
+  async function countNewlines(filePath, size) {
+    const handle = await fs.promises.open(filePath, 'r');
+    try {
+      const chunk = Buffer.alloc(1024 * 1024);
+      let position = 0;
+      let newlines = 0;
+      let lastByte = 0x0a;
+      while (position < size) {
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+        if (bytesRead <= 0) break;
+        for (let index = 0; index < bytesRead; index += 1) {
+          if (chunk[index] === 0x0a) newlines += 1;
+          lastByte = chunk[index];
+        }
+        position += bytesRead;
+        if (bytesRead < chunk.length) break;
+      }
+      return { newlines, endsWithNewline: lastByte === 0x0a || size === 0 };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
+   * Progress sources, in reliability order: a line/JSON counter over a
+   * checkpoint file beats a regex over a log that may stay silent for hours.
+   */
+  async function readProgress(spec, stat) {
+    const progress = spec.progress;
+    if (progress === undefined || progress === null) return undefined;
+    const kind = progress.kind === 'lines' || progress.kind === 'json_rows' ? progress.kind : 'regex';
+    if (kind === 'lines') {
+      const { newlines, endsWithNewline } = await countNewlines(spec.path, stat.size);
+      const total = newlines + (endsWithNewline ? 0 : 1);
+      const skip = Number.isFinite(progress.skip) && progress.skip > 0 ? Math.round(progress.skip) : 0;
+      return { kind: 'lines', source: spec.path, total, rows: Math.max(0, total - skip), skip };
+    }
+    if (kind === 'json_rows') {
+      if (stat.size > 32 * 1024 * 1024) return { kind: 'json_rows', source: spec.path, error: 'file too large to parse' };
+      const raw = await fs.promises.readFile(spec.path, 'utf8');
+      const parsed = JSON.parse(raw);
+      let rows;
+      if (Array.isArray(parsed)) rows = parsed.length;
+      else if (parsed !== null && typeof parsed === 'object') {
+        const key = typeof progress.key === 'string' && progress.key.length > 0 ? progress.key : undefined;
+        const value = key === undefined ? parsed : parsed[key];
+        rows = Array.isArray(value) ? value.length : value !== null && typeof value === 'object' ? Object.keys(value).length : undefined;
+      }
+      return { kind: 'json_rows', source: spec.path, rows: Number.isFinite(rows) ? rows : undefined };
+    }
+    if (typeof progress.regex !== 'string' || progress.regex.length === 0) return undefined;
+    return inspectWithRegex(spec, progress.regex, stat);
+  }
+
+  async function inspectWithRegex(spec, pattern, stat) {
+    const handle = await fs.promises.open(spec.path, 'r');
+    try {
+      const start = Math.max(0, stat.size - 65536);
+      const buffer = Buffer.alloc(stat.size - start);
+      await handle.read(buffer, 0, buffer.length, start);
+      const decoded = decodeLogTail(buffer);
+      let text = decoded.text;
+      const cut = text.indexOf('\n');
+      if (start > 0 && cut >= 0 && cut < text.length - 1) text = text.slice(cut + 1);
+      const regex = new RegExp(pattern, 'g');
+      let last;
+      let match;
+      while ((match = regex.exec(text)) !== null) {
+        if (match[0].length > 0) last = match[0];
+        if (regex.lastIndex === match.index) regex.lastIndex += 1;
+      }
+      return {
+        kind: 'regex',
+        source: spec.path,
+        encoding: decoded.encoding,
+        value: last === undefined ? undefined : last.trim(),
+      };
+    } finally {
+      await handle.close();
+    }
+  }
+
   async function inspectFile(spec) {
     const filePath = spec.path;
     const view = { path: filePath, exists: false };
@@ -1007,29 +1176,43 @@ export function apply(ctx, config = {}) {
       view.size = stat.size;
       view.updated_at = new Date(stat.mtimeMs).toISOString();
       view.age_seconds = Math.max(0, Math.round((Date.now() - stat.mtimeMs) / 1000));
-      if (!stat.isDirectory() && stat.size > 0 && typeof spec.progressRegex === 'string') {
-        const handle = await fs.promises.open(filePath, 'r');
+      if (!stat.isDirectory() && stat.size > 0) {
         try {
-          const start = Math.max(0, stat.size - 16384);
-          const buffer = Buffer.alloc(stat.size - start);
-          await handle.read(buffer, 0, buffer.length, start);
-          const tail = buffer.toString('utf8');
-          const regex = new RegExp(spec.progressRegex, 'g');
-          let last;
-          let match;
-          while ((match = regex.exec(tail)) !== null) {
-            if (match[0].length > 0) last = match[0];
-            if (regex.lastIndex === match.index) regex.lastIndex += 1;
+          const measured = await readProgress(
+            { ...spec, progress: spec.progress ?? (typeof spec.progressRegex === 'string' && spec.progressRegex.length > 0 ? { kind: 'regex', regex: spec.progressRegex } : undefined) },
+            stat,
+          );
+          if (measured !== undefined) {
+            view.progress_kind = measured.kind;
+            if (measured.rows !== undefined) view.rows = measured.rows;
+            if (measured.total !== undefined) view.progress_total = measured.total;
+            if (measured.encoding !== undefined) view.encoding = measured.encoding;
+            if (typeof measured.value === 'string') view.progress = measured.value;
+            if (typeof measured.error === 'string') view.progress_error = measured.error;
           }
-          if (last !== undefined) view.progress = last.trim();
-        } finally {
-          await handle.close();
+        } catch (error) {
+          view.progress_error = errorChain(error);
         }
       }
     } catch (error) {
       view.error = errorChain(error);
     }
     return view;
+  }
+
+  function normaliseProgressSpec(spec) {
+    if (spec === undefined || spec === null) return undefined;
+    if (typeof spec === 'string') return spec.length > 0 ? { kind: 'regex', regex: spec } : undefined;
+    if (typeof spec !== 'object') return undefined;
+    const kind = spec.kind === 'lines' ? 'lines' : spec.kind === 'json_rows' ? 'json_rows' : 'regex';
+    if (kind === 'lines') {
+      return { kind, skip: Number.isFinite(spec.skip) && spec.skip > 0 ? Math.round(spec.skip) : undefined };
+    }
+    if (kind === 'json_rows') {
+      return { kind, key: typeof spec.key === 'string' && spec.key.length > 0 ? spec.key : undefined };
+    }
+    const regex = typeof spec.regex === 'string' ? spec.regex : undefined;
+    return regex === undefined || regex.length === 0 ? undefined : { kind: 'regex', regex };
   }
 
   function createWatch(input) {
@@ -1040,6 +1223,7 @@ export function apply(ctx, config = {}) {
         .map((item) => ({
           path: absolutePath(item.path, input.cwd),
           progressRegex: typeof item.progress_regex === 'string' && item.progress_regex.length > 0 ? item.progress_regex : undefined,
+          progress: normaliseProgressSpec(item.progress ?? (typeof item.progress_regex === 'string' && item.progress_regex.length > 0 ? { kind: 'regex', regex: item.progress_regex } : (typeof item.progress === 'string' ? { kind: 'regex', regex: item.progress } : undefined))),
         }))
       : [];
     let matcher;
@@ -1050,11 +1234,25 @@ export function apply(ctx, config = {}) {
       const cmdline = typeof input.processMatch.cmdline === 'string' ? input.processMatch.cmdline : undefined;
       const pid = Number.isFinite(input.processMatch.pid) ? input.processMatch.pid : undefined;
       if (cmdline !== undefined || cmdlines.length > 0 || pid !== undefined) {
-        matcher = { cmdline, cmdlines, pid, since: Number.isFinite(input.processMatch.since) ? input.processMatch.since : now - 60000 };
+        // Manual watches must see processes that started long before the watch
+        // (a background experiment is exactly that case); only auto-detected
+        // launches are bounded by their launch time.
+        const since = Number.isFinite(input.processMatch.since)
+          ? input.processMatch.since
+          : input.kind === 'auto'
+            ? now
+            : undefined;
+        matcher = {
+          cmdline,
+          cmdlines,
+          pid,
+          since,
+          pidCreatedAt: Number.isFinite(input.processMatch.pidCreatedAt) ? input.processMatch.pidCreatedAt : undefined,
+        };
       }
     }
     if (files.length === 0 && matcher === undefined) return undefined;
-    const signature = input.signature ?? `${files.map((item) => item.path).join('|')}#${matcher?.cmdline ?? matcher?.cmdlines?.join('|') ?? ''}#${input.sessionId ?? ''}`;
+    const signature = input.signature ?? `${files.map((item) => item.path).join('|')}#${matcher?.cmdline ?? matcher?.cmdlines?.join('|') ?? ''}#${matcher?.pid ?? ''}#${input.sessionId ?? ''}`;
     for (const existing of watches.values()) {
       if (existing.signature === signature && now - existing.createdAt < WATCH_SIGNATURE_TTL_MS) return existing;
     }
@@ -1139,25 +1337,48 @@ export function apply(ctx, config = {}) {
 
   async function watchStatus(watch) {
     const snapshot = await processSnapshot();
-    const procs = await resolveMatchedProcesses(snapshot, watch.processMatch);
+    const matcher = watch.processMatch;
+    const procs = await resolveMatchedProcesses(snapshot, matcher);
+    let processState;
+    if (matcher === undefined) processState = 'not_configured';
+    else if (snapshot.error !== undefined) processState = 'unavailable';
+    else processState = procs.length > 0 ? 'matched' : 'not_found';
     const files = [];
     for (const spec of watch.files) {
       const view = await inspectFile(spec);
       const previous = watch.lastProgress.get(spec.path);
-      if (typeof view.progress === 'string') {
-        view.changed_since_last_check = previous !== undefined && previous !== view.progress;
-        watch.lastProgress.set(spec.path, view.progress);
+      const current = view.rows !== undefined ? `rows:${view.rows}` : typeof view.progress === 'string' ? view.progress : undefined;
+      if (current !== undefined) {
+        view.changed_since_last_check = previous !== undefined && previous !== current;
+        watch.lastProgress.set(spec.path, current);
       }
       files.push(view);
     }
     const age = (view) => (Number.isFinite(view.age_seconds) ? view.age_seconds : Number.POSITIVE_INFINITY);
-    const freshFiles = files.filter((view) => view.exists === true && age(view) <= watch.staleSeconds);
-    const anyFile = files.some((view) => view.exists === true);
+    const existingFiles = files.filter((view) => view.exists === true);
+    const recentlyTouched = existingFiles.filter((view) => age(view) <= watch.staleSeconds);
+    const progressed = files.filter((view) => view.changed_since_last_check === true);
     let state;
-    if (procs.length > 0) state = 'running';
-    else if (freshFiles.length > 0) state = 'recent_activity';
-    else if (anyFile) state = 'stalled';
-    else state = 'unknown';
+    let verdict;
+    if (processState === 'matched') {
+      state = 'running';
+      verdict = 'alive';
+    } else if (processState === 'unavailable') {
+      state = 'unknown';
+      verdict = 'unconfirmed';
+    } else if (progressed.length > 0) {
+      state = 'progress_advanced';
+      verdict = 'active_but_unconfirmed';
+    } else if (recentlyTouched.length > 0) {
+      state = 'file_touched';
+      verdict = 'active_but_unconfirmed';
+    } else if (processState === 'not_found' && existingFiles.length > 0) {
+      state = 'quiet';
+      verdict = 'unconfirmed';
+    } else {
+      state = 'unknown';
+      verdict = 'unconfirmed';
+    }
     watch.lastState = state;
     watch.lastCheckedAt = Date.now();
     return {
@@ -1165,35 +1386,54 @@ export function apply(ctx, config = {}) {
       name: watch.name,
       kind: watch.kind,
       state,
+      verdict,
+      process_state: processState,
       session_id: watch.sessionId ?? null,
       created_at: new Date(watch.createdAt).toISOString(),
       last_checked_at: new Date(watch.lastCheckedAt).toISOString(),
       stale_seconds: watch.staleSeconds,
-      process: procs.slice(0, 3).map((item) => ({ pid: item.pid, name: item.name, commandline: preview(item.commandline, 300) })),
+      process: procs.slice(0, 3).map((item) => ({ pid: item.pid, name: item.name, created_at: item.createdAt === undefined ? null : new Date(item.createdAt).toISOString(), commandline: preview(item.commandline, 300) })),
+      process_since: watch.processMatch?.since === undefined ? null : new Date(watch.processMatch.since).toISOString(),
+      process_pid: watch.processMatch?.pid ?? null,
       process_scan_error: snapshot.error === undefined ? null : preview(snapshot.error, 300),
       files,
-      summary: watchSummary(state, procs, files, watch.staleSeconds, snapshot.error),
+      summary: watchSummary({ state, verdict, processState, procs, files, staleSeconds: watch.staleSeconds, scanError: snapshot.error, progressed }),
     };
   }
 
-  function watchSummary(state, procs, files, staleSeconds, scanError) {
+  function watchSummary({ state, verdict, processState, procs, files, staleSeconds, scanError, progressed }) {
     const parts = [];
-    if (procs.length > 0) {
-      parts.push(`process running: ${procs.slice(0, 2).map((item) => `${item.name || 'process'}(${item.pid})`).join(', ')}${procs.length > 2 ? ` +${procs.length - 2}` : ''}`);
+    if (processState === 'matched') {
+      parts.push(`process confirmed alive: ${procs.slice(0, 2).map((item) => `${item.name || 'process'}(${item.pid})`).join(', ')}${procs.length > 2 ? ` +${procs.length - 2}` : ''}`);
+    } else if (processState === 'unavailable') {
+      parts.push(`process not confirmed: process query unavailable${typeof scanError === 'string' && scanError.length > 0 ? ` (${preview(scanError, 120)})` : ''}`);
+    } else if (processState === 'not_configured') {
+      parts.push('process not tracked (files only)');
     } else {
-      parts.push('no matching process');
-    }
-    if (state !== 'running' && typeof scanError === 'string' && scanError.length > 0) {
-      parts.push(`process scan limited: ${preview(scanError, 120)}`);
+      parts.push('no matching process now (this alone does not prove it stopped)');
     }
     const newest = files
       .filter((view) => view.exists === true)
       .sort((left, right) => (left.age_seconds ?? 1e9) - (right.age_seconds ?? 1e9))[0];
     if (newest !== undefined) {
-      parts.push(`${path.basename(newest.path)} updated ${newest.age_seconds}s ago${typeof newest.progress === 'string' ? ` (${newest.progress})` : ''}`);
+      const progressText = newest.rows !== undefined
+        ? `progress ${newest.rows} rows`
+        : typeof newest.progress === 'string'
+          ? `progress ${newest.progress}`
+          : newest.progress_kind === 'regex'
+            ? 'no progress match yet'
+            : 'no progress pattern configured';
+      const delta = newest.changed_since_last_check === true ? 'advanced since last check' : newest.changed_since_last_check === false ? 'unchanged since last check' : 'first reading';
+      parts.push(`${path.basename(newest.path)} updated ${newest.age_seconds}s ago; ${progressText} (${delta})`);
+    } else if (files.length > 0) {
+      parts.push(`watched file${files.length > 1 ? 's' : ''} not found`);
     }
-    if (state === 'recent_activity') parts.push('files still updating, process not matched');
-    if (state === 'stalled') parts.push(`stalled: no file update for more than ${staleSeconds}s`);
+    if (state === 'quiet') {
+      parts.push(`quiet: no file update for more than ${staleSeconds}s and no process matched — a silent step or a finished run, not distinguishable from here`);
+    }
+    if (verdict === 'active_but_unconfirmed') {
+      parts.push('file activity only: this says the file moved, not that it is still progressing');
+    }
     return parts.join('; ');
   }
 
@@ -2077,17 +2317,21 @@ export function apply(ctx, config = {}) {
 
     if (pathname === '/v1/watches' && req.method === 'POST') {
       const body = await readBody(req);
+      const rawProcess = body?.process !== null && typeof body?.process === 'object' ? body.process : undefined;
+      const processMatch = rawProcess === undefined
+        ? undefined
+        : { ...rawProcess, pidCreatedAt: Number.isFinite(rawProcess.pid_created_at) ? rawProcess.pid_created_at : rawProcess.pidCreatedAt };
       const watch = createWatch({
         kind: 'manual',
         name: body?.name,
         sessionId: typeof body?.session_id === 'string' ? body.session_id : undefined,
         cwd: typeof body?.cwd === 'string' ? body.cwd : undefined,
         files: Array.isArray(body?.files) ? body.files : [],
-        processMatch: body?.process !== null && typeof body?.process === 'object' ? body.process : undefined,
+        processMatch,
         staleSeconds: body?.stale_seconds,
       });
       if (watch === undefined) {
-        sendJson(res, 400, { ok: false, error: 'provide files: [{path, progress_regex?}] and/or process: {cmdline | cmdlines[] | pid}' });
+        sendJson(res, 400, { ok: false, error: 'provide files: [{path, progress?: {kind: "lines"|"json_rows"|"regex", ...}}] and/or process: {cmdline | cmdlines[] | pid | pid_created_at}' });
         return;
       }
       sendJson(res, 200, { ok: true, watch: await watchStatus(watch) });
